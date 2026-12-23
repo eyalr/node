@@ -1,0 +1,73 @@
+--- a/lib/internal/http/outgoing.js
++++ b/lib/internal/http/outgoing.js
+@@ -1210,6 +1210,14 @@
+   if (!fromEnd && msg.socket && !msg.socket.writableCorked) {
+     msg.cork();
+     process.nextTick(connectionCorkNT, msg);
++
++    // Keep a large first response string separate from the corked header.
++    // Joining them can retain a flattened copy until the socket drains.
++    if (typeof chunk === 'string' && chunk.length > 65535 &&
++        msg.req && !msg._headerSent && !msg.chunkedEncoding &&
++        (encoding || msg.socket._writableState?.defaultEncoding) === 'utf8') {
++      msg._send('', encoding);
++    }
+   }
+ 
+   if (chunk.length !== 0) {
+diff --git a/test/parallel/test-http-outgoing-large-utf8.js b/test/parallel/test-http-outgoing-large-utf8.js
+new file mode 100644
+index 0000000..e7ccff6
+--- /dev/null
++++ b/test/parallel/test-http-outgoing-large-utf8.js
+@@ -0,0 +1,50 @@
++'use strict';
++const common = require('../common');
++const assert = require('assert');
++const http = require('http');
++const net = require('net');
++
++// A large first string should reach the socket without a prefixed header.
++// The separate header must still use the encoding of the original write.
++for (const encoding of ['utf8', 'latin1']) {
++  const body = 'x'.repeat(65536);
++  const server = http.createServer(common.mustCall((req, res) => {
++    res.sendDate = false;
++    res.setHeader('X-Name', 'café');
++    res.setHeader('Content-Length', body.length);
++    const socket = res.socket;
++    socket.setDefaultEncoding(encoding);
++    const write = socket.write;
++    let separate = false;
++    let written = false;
++    socket.write = function(chunk, ...args) {
++      if (chunk === body)
++        separate = true;
++      return write.call(this, chunk, ...args);
++    };
++    res.write(body, common.mustCall(() => {
++      written = true;
++    }));
++    res.end(common.mustCall(() => {
++      assert.strictEqual(written, true);
++      assert.strictEqual(separate, encoding === 'utf8');
++    }));
++  }));
++
++  server.listen(0, '127.0.0.1', common.mustCall(() => {
++    const client = net.connect(server.address().port, '127.0.0.1');
++    const chunks = [];
++    client.write('GET / HTTP/1.1\r\nHost: localhost\r\n' +
++                 'Connection: close\r\n\r\n');
++    client.on('data', (chunk) => chunks.push(chunk));
++    client.on('end', common.mustCall(() => {
++      const response = Buffer.concat(chunks);
++      const end = response.indexOf('\r\n\r\n');
++      assert(end > 0);
++      const name = Buffer.from('X-Name: café', encoding);
++      assert(response.subarray(0, end).includes(name));
++      assert.strictEqual(response.toString('ascii', end + 4), body);
++      server.close();
++    }));
++  }));
++}
