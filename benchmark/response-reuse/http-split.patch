@@ -1,0 +1,23 @@
+--- a/lib/internal/http/outgoing.js
++++ b/lib/internal/http/outgoing.js
+@@ -449,14 +449,17 @@
+   if (!this._headerSent && this._header !== null) {
+     // `this._header` can be null if OutgoingMessage is used without a proper Socket
+     // See: /test/parallel/test-http-outgoing-message-inheritance.js
+-    if (typeof data === 'string' &&
+-        (encoding === 'utf8' || encoding === 'latin1' || !encoding)) {
++    const utf8 = typeof data === 'string' && (!encoding || encoding === 'utf8');
++    // Avoid retaining a flattened copy of a large body with its header
++    // while a vectored write waits for the peer to read.
++    if ((utf8 && data.length <= 65535) ||
++        (typeof data === 'string' && encoding === 'latin1')) {
+       data = this._header + data;
+     } else {
+       const header = this._header;
+       this.outputData.unshift({
+         data: header,
+-        encoding: 'latin1',
++        encoding: utf8 ? 'utf8' : 'latin1',
+         callback: null,
+       });
+       this.outputSize += header.length;

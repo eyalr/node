@@ -1,0 +1,13 @@
+--- a/lib/reply.js
++++ b/lib/reply.js
+@@ -665,6 +665,10 @@
+   }
+ 
+   safeWriteHead(reply, statusCode)
++  if (reply[kReplyTrailers] === null && typeof payload === 'string' && payload.length > 65535) {
++    res.end(payload)
++    return
++  }
+   // write payload first
+   res.write(payload)
+   // then send trailers
