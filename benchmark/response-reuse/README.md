@@ -10,4 +10,4 @@ app.get('/catalog', (request, reply) => catalog.send(reply));
 
 Publish a new version with catalog.replace(newSerializedJSON). For plain objects use jsonSnapshot(initialValue) and replace(newValue). Keep separate instances per representation. Never reuse private or personalized responses between users. Fastify onSend sees a Buffer. Middleware must treat it as read-only. Check custom serializers, escaping and content negotiation. Pending responses can keep old versions alive.
 
-The patches are experimental comparisons only. fastify-end.patch targets Fastify 5.6.2 and bypasses write middleware. http-split.patch targets the Node HTTP implementation on top of the stream storage patch. Neither patch is required by the helper.
+The patches are historical comparisons only. Do not deploy http-split.patch. It can change header bytes if the socket uses a custom default encoding, as confirmed with Latin-1. fastify-end.patch targets Fastify 5.6.2 and bypasses write middleware. http-split.patch targets the Node HTTP implementation on top of the stream storage patch. Neither patch is required by the helper.
