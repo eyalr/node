@@ -16,8 +16,7 @@ function concat(length, base) {
 
 const separator = Buffer.from('|');
 const writes = [];
-// Writev() reserves 3 bytes per character for UTF-8 strings of up to 65535
-// characters and the exact size for longer ones.
+// Exercise both sides of the exact-size threshold for one-byte strings.
 for (const length of [0, 13, 5461, 16385, 65535, 65536]) {
   // ASCII, non-ASCII Latin-1, two-byte.
   for (const base of [0x61, 0xe0, 0x2000]) {
