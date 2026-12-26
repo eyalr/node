@@ -967,9 +967,10 @@ BaseObjectPtr<Http2Stream> Http2Session::RemoveStream(int32_t id) {
   BaseObjectPtr<Http2Stream> stream;
   if (streams_.empty())
     return stream;
-  stream = FindStream(id);
-  if (stream) {
-    streams_.erase(id);
+  const auto it = streams_.find(id);
+  if (it != streams_.end()) {
+    stream = it->second;
+    streams_.erase(it);
     // The stream can outlive the session, for example while one of its writes
     // is still on the socket. Headers that were not passed to JS, such as an
     // oversized block that caused the stream to be reset, hold nghttp2 memory
