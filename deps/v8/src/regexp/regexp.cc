@@ -22,6 +22,7 @@
 #include "src/regexp/regexp-macro-assembler-arch.h"
 #include "src/regexp/regexp-macro-assembler-tracer.h"
 #include "src/regexp/regexp-parser.h"
+#include "src/regexp/regexp-search-window-inl.h"
 #include "src/regexp/regexp-stack.h"
 #include "src/regexp/regexp-utils.h"
 #include "src/strings/string-search.h"
@@ -955,6 +956,10 @@ int RegExpImpl::IrregexpExecRaw(Isolate* isolate,
   bool is_one_byte = String::IsOneByteRepresentationUnderneath(*subject);
 
   if (!regexp_data->ShouldProduceBytecode()) {
+    if (is_one_byte) {
+      index = regexp_search::FirstStart(*regexp_data, *subject, index);
+      if (index < 0) return RegExp::RE_FAILURE;
+    }
     do {
       EnsureCompiledIrregexp(isolate, regexp_data, subject, is_one_byte);
       // The stack is used to allocate registers for the compiled regexp code.
