@@ -453,9 +453,6 @@ class NfaInterpreter {
       lookaround_match_index_array_allocator_.emplace(zone_);
 
       lookaround_table_.emplace(zone_);
-      for (int i = lookarounds_.length() - 1; i >= 0; --i) {
-        lookaround_table_->emplace_back(input_.length() + 1, zone_);
-      }
     }
 
     // Precomputes the memory consumption of a single thread, to be used by
@@ -477,6 +474,156 @@ class NfaInterpreter {
               LastInputIndex());
   }
 
+  // Verify the compiler's unanchored, non-greedy "match anywhere" loop.
+  bool HasSearchPreamble(int pc) const {
+    using I = RegExpInstruction;
+    if (pc < 0 || pc > bytecode_.length() - 6) return false;
+    const I* p = bytecode_.begin() + pc;
+    return p[0].opcode == I::FORK && p[0].payload.pc == pc + 2 &&
+           p[1].opcode == I::JMP && p[1].payload.pc == pc + 6 &&
+           p[2].opcode == I::BEGIN_LOOP &&
+           p[3].opcode == I::CONSUME_RANGE &&
+           p[3].payload.consume_range.min == 0 &&
+           p[3].payload.consume_range.max == 0xffff &&
+           p[4].opcode == I::END_LOOP && p[5].opcode == I::FORK &&
+           p[5].payload.pc == pc + 2;
+  }
+
+  // Reduce small captureless programs to ordered tests of at most two
+  // input units. A one-unit lookahead is a local predicate, so no table
+  // proportional to the subject length is needed. Reject the entire plan
+  // before touching the output if any path cannot be represented.
+  std::optional<int> TryShortAlternatives(int32_t* output, int capacity) {
+    using I = RegExpInstruction;
+    if (register_count_per_match_ != 2 || bytecode_.length() < 10 ||
+        bytecode_.length() > 64 || !HasSearchPreamble(0) ||
+        bytecode_[6].opcode != I::SET_REGISTER_TO_CP ||
+        bytecode_[6].payload.register_index != 0) {
+      return std::nullopt;
+    }
+
+    enum Test { kNone, kConsume, kPositive, kNegative };
+    struct Tail {
+      Test test = kNone;
+      I::Uc16Range range = {};
+    };
+    struct Path {
+      int pc;
+      int first = -1;
+      Tail tail = {};
+    };
+    constexpr int kMaxPaths = 8;
+    Path stack[kMaxPaths];
+    Tail tails[kMaxPaths];
+    uint8_t starts[256] = {};
+    int count = 0;
+    int pending = 1;
+    int budget = 64;
+    stack[0] = {7};
+    while (pending) {
+      Path path = stack[--pending];
+      for (;;) {
+        int pc = path.pc++;
+        if (--budget < 0 || pc < 0 || pc >= bytecode_.length()) {
+          return std::nullopt;
+        }
+        const I& inst = bytecode_[pc];
+        if (inst.opcode == I::FORK || inst.opcode == I::JMP) {
+          if (inst.payload.pc <= pc) return std::nullopt;
+          if (inst.opcode == I::FORK) {
+            // The fall-through path takes precedence over the fork target.
+            if (pending == kMaxPaths) return std::nullopt;
+            stack[pending] = path;
+            stack[pending++].pc = inst.payload.pc;
+          } else {
+            path.pc = inst.payload.pc;
+          }
+        } else if (inst.opcode == I::BEGIN_LOOP) {
+          // A one-character optional body always satisfies END_LOOP.
+          int body = pc + 1;
+          if (body < bytecode_.length() &&
+              bytecode_[body].opcode == I::SET_QUANTIFIER_TO_CLOCK) {
+            ++body;
+          }
+          if (path.first >= 0 || body + 1 >= bytecode_.length() ||
+              bytecode_[body].opcode != I::CONSUME_RANGE ||
+              bytecode_[body + 1].opcode != I::END_LOOP) {
+            return std::nullopt;
+          }
+          path.first = body;
+          path.pc = body + 2;
+        } else if (inst.opcode == I::CONSUME_RANGE) {
+          if (path.first < 0) {
+            path.first = pc;
+          } else if (path.tail.test == kNone) {
+            path.tail = {kConsume, inst.payload.consume_range};
+          } else {
+            return std::nullopt;
+          }
+        } else if (inst.opcode == I::READ_LOOKAROUND_TABLE) {
+          auto check = inst.payload.lookaround;
+          if (path.first < 0 || path.tail.test != kNone ||
+              check.type() != RegExpLookaround::LOOKAHEAD ||
+              check.index() >= static_cast<uint32_t>(lookarounds_.length())) {
+            return std::nullopt;
+          }
+          const auto& look = lookarounds_.at(check.index());
+          int body = look.match_pc + 7;
+          if (look.type != RegExpLookaround::LOOKAHEAD ||
+              !HasSearchPreamble(look.match_pc + 1) ||
+              body + 1 >= bytecode_.length() || look.capture_pc != body + 2 ||
+              bytecode_[body].opcode != I::CONSUME_RANGE) {
+            return std::nullopt;
+          }
+          path.tail = {check.is_positive() ? kPositive : kNegative,
+                       bytecode_[body].payload.consume_range};
+        } else if (inst.opcode == I::SET_REGISTER_TO_CP &&
+                   inst.payload.register_index == 1 && path.first >= 0 &&
+                   path.pc < bytecode_.length() &&
+                   bytecode_[path.pc].opcode == I::ACCEPT) {
+          if (count == kMaxPaths) return std::nullopt;
+          auto range = bytecode_[path.first].payload.consume_range;
+          for (int c = range.min; c <= range.max && c < 256; ++c) {
+            starts[c] |= static_cast<uint8_t>(1u << count);
+          }
+          tails[count++] = path.tail;
+          break;
+        } else {
+          return std::nullopt;
+        }
+      }
+    }
+
+    // Only scalar values survive an interrupt. The input may move.
+    int written = 0;
+    int ticks = 32;
+    for (int i = input_index_; i < input_.length() && written < capacity;) {
+      if (--ticks == 0) {
+        int err = HandleInterrupts();
+        if (err != RegExp::kInternalRegExpSuccess) return err;
+        ticks = 32;
+      }
+      int start = i++;
+      unsigned mask = starts[input_[start]];
+      if (!mask) continue;
+      for (int j = 0; mask; mask >>= 1, ++j) {
+        if (!(mask & 1)) continue;
+        Tail tail = tails[j];
+        if (tail.test != kNone) {
+          bool inside = i < input_.length() && input_[i] >= tail.range.min &&
+                        input_[i] <= tail.range.max;
+          if (inside == (tail.test == kNegative)) continue;
+          if (tail.test == kConsume) ++i;
+        }
+        output[2 * written] = start;
+        output[2 * written + 1] = i;
+        ++written;
+        break;
+      }
+    }
+    return written;
+  }
+
   // Finds matches and writes their concatenated capture registers to
   // `output_registers`.  `output_registers[i]` has to be valid for all i <
   // output_register_count.  The search continues until all remaining matches
@@ -485,7 +632,16 @@ class NfaInterpreter {
   int FindMatches(int32_t* output_registers, int output_register_count) {
     const int max_match_num = output_register_count / register_count_per_match_;
 
+    if constexpr (sizeof(Character) == 1) {
+      if (auto n = TryShortAlternatives(output_registers, max_match_num)) {
+        return *n;
+      }
+    }
+
     if (!only_captureless_lookbehinds_) {
+      for (int i = lookarounds_.length() - 1; i >= 0; --i) {
+        lookaround_table_->emplace_back(input_.length() + 1, zone_);
+      }
       int err_code = FillLookaroundTable();
       if (err_code != RegExp::kInternalRegExpSuccess) {
         return err_code;
