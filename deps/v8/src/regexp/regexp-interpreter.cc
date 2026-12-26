@@ -17,6 +17,7 @@
 #include "src/regexp/regexp-bytecodes-inl.h"
 #include "src/regexp/regexp-bytecodes.h"
 #include "src/regexp/regexp-macro-assembler.h"
+#include "src/regexp/regexp-search-window-inl.h"
 #include "src/regexp/regexp-stack.h"  // For kMaximumStackSize.
 #include "src/regexp/regexp-utils.h"
 #include "src/regexp/regexp.h"
@@ -1239,6 +1240,11 @@ int IrregexpInterpreter::Match(Isolate* isolate,
   bool is_any_unicode =
       IsEitherUnicode(JSRegExp::AsRegExpFlags(regexp_data->flags()));
   bool is_one_byte = String::IsOneByteRepresentationUnderneath(subject_string);
+  if (is_one_byte) {
+    start_position = regexp_search::FirstStart(regexp_data, subject_string,
+                                               start_position);
+    if (start_position < 0) return FAILURE;
+  }
   SBXCHECK(regexp_data->has_bytecode(is_one_byte));
   Tagged<TrustedByteArray> code_array = regexp_data->bytecode(is_one_byte);
   int total_register_count = regexp_data->max_register_count();
