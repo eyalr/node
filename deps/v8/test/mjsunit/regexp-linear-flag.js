@@ -22,6 +22,26 @@ assertEquals("EXPERIMENTAL", %RegexpTypeTag(/(a*)*x/l));
 // experimental engine.
 assertThrows(() => /(a*)\1/l, SyntaxError);
 
+// The linear engine already writes the offsets used to build match indices.
+{
+  const re = /(?<letter>a)(b)?/dgl;
+  assertEquals("EXPERIMENTAL", %RegexpTypeTag(re));
+  assertTrue(re.hasIndices);
+  const first = re.exec("xaba");
+  assertEquals([1, 3], first.indices[0]);
+  assertEquals([1, 2], first.indices.groups.letter);
+  assertSame(first.indices[1], first.indices.groups.letter);
+  assertEquals([2, 3], first.indices[2]);
+  const second = re.exec("xaba");
+  assertEquals([3, 4], second.indices[0]);
+  assertEquals([3, 4], second.indices.groups.letter);
+  assertEquals(undefined, second.indices[2]);
+  assertEquals(4, re.lastIndex);
+  assertEquals(null, re.exec("xaba"));
+  assertEquals(0, re.lastIndex);
+  assertEquals([0, 0], /()/dl.exec("").indices[1]);
+}
+
 // The flags field of a regexp should be sorted.
 assertEquals("glmsy", (/asdf/lymsg).flags);
 
