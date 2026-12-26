@@ -134,3 +134,15 @@ Test(/(?:(?:(a)|b)+|c){3}/, 'bbcbac', ['bbcba', 'a'], 0);
 // consumption or trigger an out-of-memory error, but it creates a detectable
 // anomaly.
 Test(/(((((a?)+)+)+)+)b/, 'a'.repeat(100000), null, 0);
+
+// Cross multiple visit counter rollovers within one search. An earlier
+// position must not suppress a thread at a later input position.
+Test(/(a*)b$/, 'a'.repeat(131075) + 'b',
+     ['a'.repeat(131075) + 'b', 'a'.repeat(131075)], 0);
+Test(/a*?b$/, 'a'.repeat(65536), null, 0);
+
+// Global searches can resume at the same position as an earlier visit.
+// Include both consumption states of a nullable quantifier.
+assertEquals(['ab', 'a', 'ab', ''], 'abaab'.match(/ab|a?/g));
+assertEquals(['abb', '', 'a', ''], 'abbxa'.match(/(?:ab?|b?)*/g));
+assertEquals(65538, 'a'.repeat(65537).match(/a??/g).length);

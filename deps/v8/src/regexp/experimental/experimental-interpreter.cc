@@ -347,9 +347,8 @@ class NfaInterpreter {
         input_(ToCharacterVector<Character>(input, no_gc_)),
         input_index_(input_index),
         clock(0),
-        pc_last_input_index_(
-            zone->AllocateArray<LastInputIndex>(bytecode_.length()),
-            bytecode_.length()),
+        visited_(zone->AllocateArray<Visit>(bytecode_.length()),
+                 bytecode_.length()),
         active_threads_(0, zone),
         blocked_threads_(0, zone),
         register_array_allocator_(zone),
@@ -464,8 +463,7 @@ class NfaInterpreter {
           sizeof(InterpreterThread);
     }
 
-    std::fill(pc_last_input_index_.begin(), pc_last_input_index_.end(),
-              LastInputIndex());
+    std::fill(visited_.begin(), visited_.end(), Visit());
   }
 
   // Finds matches and writes their concatenated capture registers to
@@ -585,9 +583,6 @@ class NfaInterpreter {
       return RegExp::kInternalRegExpSuccess;
     }
 
-    std::fill(pc_last_input_index_.begin(), pc_last_input_index_.end(),
-              LastInputIndex());
-
     int old_input_index = input_index_;
 
     for (int i = lookarounds_.length() - 1; i >= 0; --i) {
@@ -642,9 +637,6 @@ class NfaInterpreter {
       }
 
       Lookaround& lookaround = lookarounds_[i];
-
-      std::fill(pc_last_input_index_.begin(), pc_last_input_index_.end(),
-                LastInputIndex());
 
       // Clean up left-over data from last iteration.
       for (InterpreterThread t : blocked_threads_) {
@@ -809,21 +801,6 @@ class NfaInterpreter {
   // code due to interrupt otherwise.
   int FindNextMatch() {
     DCHECK(active_threads_.is_empty());
-    // TODO(mbid,v8:10765): Can we get around resetting `pc_last_input_index_`
-    // here? As long as
-    //
-    //   pc_last_input_index_[pc] < input_index_
-    //
-    // for all possible program counters pc that are reachable without input
-    // from pc = 0 and
-    //
-    //   pc_last_input_index_[k] <= input_index_
-    //
-    // for all k > 0 hold I think everything should be fine.  Maybe we can do
-    // something about this in `SetInputIndex`.
-    std::fill(pc_last_input_index_.begin(), pc_last_input_index_.end(),
-              LastInputIndex());
-
     // Clean up left-over data from a previous call to FindNextMatch.
     for (InterpreterThread t : blocked_threads_) {
       DestroyThread(t);
@@ -875,11 +852,10 @@ class NfaInterpreter {
       // incremented at each cycle of a 3 GHz processor.
       DCHECK_GT(clock, 0);
 
-      if (IsPcProcessed(t.pc, t.consumed_since_last_quantifier)) {
+      if (!FirstVisit(t)) {
         DestroyThread(t);
         return RegExp::kInternalRegExpSuccess;
       }
-      MarkPcProcessed(t.pc, t.consumed_since_last_quantifier);
 
       RegExpInstruction inst = bytecode_[t.pc];
 
@@ -1097,6 +1073,15 @@ class NfaInterpreter {
   // `active_threads_` is empty afterwards.  `blocked_threads_` are sorted from
   // low to high priority.
   int RunActiveThreads() {
+    // One pass processes all active threads at one input position. A
+    // new search or a lookaround may revisit the same position. Give it
+    // a fresh generation without clearing the entire table each time.
+    generation_ += 1;
+    if (V8_UNLIKELY(generation_ == 0)) {
+      std::fill(visited_.begin(), visited_.end(), Visit());
+      generation_ = 1;
+    }
+
     while (!active_threads_.is_empty()) {
       int err_code = RunActiveThread(active_threads_.RemoveLast());
       if (err_code != RegExp::kInternalRegExpSuccess) return err_code;
@@ -1105,9 +1090,7 @@ class NfaInterpreter {
     return RegExp::kInternalRegExpSuccess;
   }
 
-  // Unblock all blocked_threads_ by feeding them an `input_char`.  Should only
-  // be called with `input_index_` pointing to the character *after*
-  // `input_char` so that `pc_last_input_index_` is updated correctly.
+  // Feed blocked threads the input character before the next pass.
   void FlushBlockedThreads(base::uc16 input_char) {
     // The threads in blocked_threads_ are sorted from high to low priority,
     // but active_threads_ needs to be sorted from low to high priority, so we
@@ -1392,43 +1375,17 @@ class NfaInterpreter {
     }
   }
 
-  // It is redundant to have two threads t, t0 execute at the same PC and
-  // consumed_since_last_quantifier values, because one of t, t0 matches iff the
-  // other does.  We can thus discard the one with lower priority.  We check
-  // whether a thread executed at some PC value by recording for every possible
-  // value of PC what the value of input_index_ was the last time a thread
-  // executed at PC. If a thread tries to continue execution at a PC value that
-  // we have seen before at the current input index, we abort it. (We execute
-  // threads with higher priority first, so the second thread is guaranteed to
-  // have lower priority.)
-  //
-  // Check whether we've seen an active thread with a given pc and
-  // consumed_since_last_quantifier value since the last increment of
-  // `input_index_`.
-  bool IsPcProcessed(int pc, typename InterpreterThread::ConsumedCharacter
-                                 consumed_since_last_quantifier) {
-    switch (consumed_since_last_quantifier) {
-      case InterpreterThread::ConsumedCharacter::DidConsume:
-        return pc_last_input_index_[pc].having_consumed_character ==
-               input_index_;
-      case InterpreterThread::ConsumedCharacter::DidNotConsume:
-        return pc_last_input_index_[pc].not_having_consumed_character ==
-               input_index_;
-    }
-  }
-
-  // Mark a pc as having been processed since the last increment of
-  // `input_index_`.
-  void MarkPcProcessed(int pc, typename InterpreterThread::ConsumedCharacter
-                                   consumed_since_last_quantifier) {
-    switch (consumed_since_last_quantifier) {
-      case InterpreterThread::ConsumedCharacter::DidConsume:
-        pc_last_input_index_[pc].having_consumed_character = input_index_;
-        break;
-      case InterpreterThread::ConsumedCharacter::DidNotConsume:
-        pc_last_input_index_[pc].not_having_consumed_character = input_index_;
-        break;
-    }
+  // Threads run in priority order. Only the first visit to each
+  // (pc, consumption state) pair in this pass can affect the result.
+  bool FirstVisit(const InterpreterThread& t) {
+    uint16_t& mark =
+        t.consumed_since_last_quantifier ==
+                InterpreterThread::ConsumedCharacter::DidConsume
+            ? visited_[t.pc].consumed
+            : visited_[t.pc].not_consumed;
+    if (mark == generation_) return false;
+    mark = generation_;
+    return true;
   }
 
   Isolate* const isolate_;
@@ -1453,26 +1410,12 @@ class NfaInterpreter {
   // Global clock counting the total of executed instructions.
   uint64_t clock;
 
-  // Stores the last input index at which a thread was activated for a given pc.
-  // Two values are stored, depending on the value
-  // consumed_since_last_quantifier of the thread.
-  class LastInputIndex {
-   public:
-    LastInputIndex() : LastInputIndex(-1, -1) {}
-    LastInputIndex(int having_consumed_character,
-                   int not_having_consumed_character)
-        : having_consumed_character(having_consumed_character),
-          not_having_consumed_character(not_having_consumed_character) {}
-
-    int having_consumed_character;
-    int not_having_consumed_character;
+  struct Visit {
+    uint16_t consumed = 0;
+    uint16_t not_consumed = 0;
   };
-
-  // pc_last_input_index_[k] records the values of input_index_ the last
-  // time a thread t such that t.pc == k was activated for both values of
-  // consumed_since_last_quantifier. Thus pc_last_input_index.size() ==
-  // bytecode.size(). See also `RunActiveThread`.
-  base::Vector<LastInputIndex> pc_last_input_index_;
+  uint16_t generation_ = 0;
+  base::Vector<Visit> visited_;
 
   // Active threads can potentially (but not necessarily) continue without
   // input.  Sorted from low to high priority.
