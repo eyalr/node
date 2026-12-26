@@ -40,6 +40,9 @@ class CanBeHandledVisitor final : private RegExpVisitor {
     // future.
     static constexpr RegExpFlags kAllowedFlags =
         RegExpFlag::kGlobal | RegExpFlag::kSticky | RegExpFlag::kMultiline |
+#ifdef V8_INTL_SUPPORT
+        RegExpFlag::kIgnoreCase |
+#endif
         RegExpFlag::kDotAll | RegExpFlag::kLinear;
     // We support Unicode iff kUnicode is among the supported flags.
     static_assert(ExperimentalRegExp::kSupportsUnicode ==
@@ -165,11 +168,6 @@ class CanBeHandledVisitor final : private RegExpVisitor {
     if (flags() != node->flags()) {
       // Flags that aren't supported by the experimental engine at all, are not
       // supported via modifiers either.
-      // TODO(pthier): Currently the only flag supported in modifiers and in
-      // the experimental engine is multi-line, which is already handled in the
-      // parser. If more flags are supported either by the experimental engine
-      // or in modifiers we need to add general support for modifiers to the
-      // experimental engine.
       if (!AreSuitableFlags(node->flags())) {
         result_ = false;
         return nullptr;
@@ -559,6 +557,7 @@ class CompileVisitor : private RegExpVisitor {
   static ZoneList<RegExpInstruction> Compile(RegExpTree* tree,
                                              RegExpFlags flags, Zone* zone) {
     CompileVisitor compiler(zone);
+    compiler.ignore_case_ = IsIgnoreCase(flags);
 
     if (!IsSticky(flags) && !tree->IsAnchoredAtStart()) {
       // The match is not anchored, i.e. may start at any input position, so we
@@ -604,7 +603,8 @@ class CompileVisitor : private RegExpVisitor {
     // threads in the regexp to resume the execution of the lookbehinds
     // automata.
     while (!compiler.lookarounds_.empty()) {
-      auto node = compiler.lookarounds_.front();
+      auto [node, ignore_case] = compiler.lookarounds_.front();
+      compiler.ignore_case_ = ignore_case;
       compiler.CompileLookaround(node);
       compiler.lookarounds_.pop_front();
     }
@@ -749,6 +749,14 @@ class CompileVisitor : private RegExpVisitor {
     // A single range is represented by a single `CONSUME_RANGE` instruction.
     // Disjoint ranges are represented by a `RANGE_COUNT` instruction followed
     // by `CONSUME_RANGE` instructions.
+#ifdef V8_INTL_SUPPORT
+    if (ignore_case_) {
+      // The ICU path uses the non-Unicode closure and no isolate state.
+      // Expand a private copy before complementing a negated class.
+      ranges = zone_->New<ZoneList<CharacterRange>>(*ranges, zone_);
+      CharacterRange::AddCaseEquivalents(nullptr, zone_, ranges, false);
+    }
+#endif
     CharacterRange::Canonicalize(ranges);
     if (negated) {
       // The complement of a disjoint, non-adjacent (i.e. `Canonicalize`d)
@@ -817,15 +825,35 @@ class CompileVisitor : private RegExpVisitor {
     UNREACHABLE();
   }
 
+  void EmitLiteral(base::uc16 c) {
+    if (ignore_case_) {
+      // In non-Unicode mode, a non-ASCII unit cannot fold to ASCII.
+      if (c >= 128) {
+        ZoneList<CharacterRange> ranges(1, zone_);
+        ranges.Add(CharacterRange::Singleton(c), zone_);
+        CompileCharacterRanges(&ranges, false);
+        return;
+      }
+      base::uc16 lower = c | 0x20;
+      if ('a' <= lower && lower <= 'z') {
+        assembler_.RangeCount(2);
+        assembler_.ConsumeRange(lower - 0x20, lower - 0x20);
+        assembler_.ConsumeRange(lower, lower);
+        return;
+      }
+    }
+    assembler_.ConsumeRange(c, c);
+  }
+
   void* VisitAtom(RegExpAtom* node, void*) override {
     if (reverse_) {
       base::Vector<const base::uc16> data = node->data();
       for (int i = data.length() - 1; i >= 0; --i) {
-        assembler_.ConsumeRange(data.at(i), data.at(i));
+        EmitLiteral(data.at(i));
       }
     } else {
       for (base::uc16 c : node->data()) {
-        assembler_.ConsumeRange(c, c);
+        EmitLiteral(c);
       }
     }
     return nullptr;
@@ -1150,7 +1178,10 @@ class CompileVisitor : private RegExpVisitor {
   }
 
   void* VisitGroup(RegExpGroup* node, void*) override {
+    bool saved = ignore_case_;
+    ignore_case_ = IsIgnoreCase(node->flags());
     node->body()->Accept(this, nullptr);
+    ignore_case_ = saved;
     return nullptr;
   }
 
@@ -1160,7 +1191,7 @@ class CompileVisitor : private RegExpVisitor {
 
     // Add the lookbehind to the queue of lookbehinds to be compiled.
     if (!ignore_lookarounds_) {
-      lookarounds_.push_back(node);
+      lookarounds_.push_back({node, ignore_case_});
     }
 
     return nullptr;
@@ -1205,7 +1236,9 @@ class CompileVisitor : private RegExpVisitor {
 
   // Stores the AST of the lookbehinds encountered in a queue. They are compiled
   // after the main expression, in breadth-first order.
-  ZoneLinkedList<RegExpLookaround*> lookarounds_;
+  // Lookarounds are emitted later, outside their enclosing modifier groups.
+  ZoneLinkedList<std::pair<RegExpLookaround*, bool>> lookarounds_;
+  bool ignore_case_ = false;
 
   std::optional<ZoneMap<int, int>> quantifier_id_remapping_;
   ZoneMap<int, int> lookaround_id_remapping_;
