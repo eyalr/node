@@ -8,26 +8,29 @@ const { once } = require('node:events');
 const http2 = require('node:http2');
 
 const count = 2;
-const body = Buffer.alloc(1024 * 1024);
 const pending = new Set();
 const resetCloses = [];
 const server = http2.createServer({ settings: { maxConcurrentStreams: count } });
 
 server.on('stream', common.mustCall((stream, headers) => {
-  stream.respond();
   if (headers[':path'] === '/reset') {
+    stream.respond();
     resetCloses.push(once(stream, 'close'));
     pending.add(stream);
-    // The body exceeds the flow-control window, so the write stays queued
-    // while the client leaves its response unread.
-    stream.end(body, common.mustCall(() => pending.delete(stream)));
+    // The client advertises a zero flow-control window, keeping writes queued
+    // until the streams are reset.
+    stream.write('pending', common.mustCall(() => pending.delete(stream)));
+    stream.end();
   } else {
-    stream.end('ok');
+    stream.respond({ ':status': 204 });
+    stream.end();
   }
 }, count * 2));
 
 server.listen(0, common.mustSucceed(async () => {
-  const client = http2.connect(`http://localhost:${server.address().port}`);
+  const client = http2.connect(`http://localhost:${server.address().port}`, {
+    settings: { initialWindowSize: 0 },
+  });
   const [settings] = await once(client, 'remoteSettings');
   assert.strictEqual(settings.maxConcurrentStreams, count);
 
@@ -42,11 +45,11 @@ server.listen(0, common.mustSucceed(async () => {
   // Removing the reset streams must leave room to open another full batch.
   await Promise.all(requests.map(async () => {
     const request = client.request();
-    request.setEncoding('utf8');
-    let response = '';
-    for await (const chunk of request)
-      response += chunk;
-    assert.strictEqual(response, 'ok');
+    const close = once(request, 'close');
+    const [headers] = await once(request, 'response');
+    assert.strictEqual(headers[':status'], 204);
+    request.resume();
+    await close;
   }));
 
   const clientClose = once(client, 'close');
