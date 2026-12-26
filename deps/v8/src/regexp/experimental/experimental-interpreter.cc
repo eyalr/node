@@ -4,6 +4,8 @@
 
 #include "src/regexp/experimental/experimental-interpreter.h"
 
+#include <cstring>
+
 #include "src/objects/string-inl.h"
 #include "src/regexp/experimental/experimental.h"
 #include "src/sandbox/check.h"
@@ -811,6 +813,73 @@ class NfaInterpreter {
     input_index_ = new_input_index;
   }
 
+  // Look only at a straight-line start of an unanchored program. A
+  // singleton after exactly k one-unit consumes is required at start + k.
+  // Stop at the first branch or assertion. The NFA still verifies the match.
+  bool SkipToPrefix() {
+    using I = RegExpInstruction;
+    if (input_.length() - input_index_ < 256 || !lookarounds_.is_empty() ||
+        bytecode_.length() < 3 || bytecode_[0].opcode != I::FORK ||
+        bytecode_[1].opcode != I::JMP) {
+      return true;
+    }
+    // The unanchored search preamble jumps to the start of capture zero.
+    int pc = bytecode_[1].payload.pc;
+    if (pc < 2 || pc >= bytecode_.length() ||
+        bytecode_[pc].opcode != I::SET_REGISTER_TO_CP ||
+        bytecode_[pc].payload.register_index != 0) {
+      return true;
+    }
+    ++pc;
+    struct Item {
+      int pc;
+      int count;
+    };
+    Item items[8];
+    int width = 0;
+    int probe = -1;
+    while (width < 8 && pc < bytecode_.length()) {
+      int n = 1;
+      if (bytecode_[pc].opcode == I::RANGE_COUNT) {
+        n = bytecode_[pc++].payload.num_ranges;
+      }
+      if (n < 1 || n > 4 || n > bytecode_.length() - pc) break;
+      if (bytecode_[pc].opcode != I::CONSUME_RANGE) break;
+      auto range = bytecode_[pc].payload.consume_range;
+      if (n == 1 && range.min == range.max && range.min <= 255) probe = width;
+      items[width++] = {pc, n};
+      pc += n;
+    }
+    if (width < 3 || probe < 0) return true;
+    const Character* data = input_.begin();
+    const int end = input_.length() - width + 1;
+    const int value = bytecode_[items[probe].pc].payload.consume_range.min;
+    // Limit uninterrupted work before returning to the regular interpreter.
+    const int limit = input_index_ + std::min(end - input_index_, 65536);
+    int pos = input_index_;
+    while (pos < limit) {
+      const void* found = std::memchr(data + pos + probe, value, limit - pos);
+      if (!found) {
+        pos = limit;
+        break;
+      }
+      pos = static_cast<const Character*>(found) - data - probe;
+      int i = 0;
+      for (; i < width; ++i) {
+        int j = 0;
+        for (; j < items[i].count; ++j) {
+          auto range = bytecode_[items[i].pc + j].payload.consume_range;
+          if (range.min <= data[pos + i] && data[pos + i] <= range.max) break;
+        }
+        if (j == items[i].count) break;
+      }
+      if (i == width) break;
+      ++pos;
+    }
+    SetInputIndex(pos);
+    return pos < end;
+  }
+
   // Find the next match and return the corresponding capture registers and
   // write its capture registers to `best_match_thread_`.  The search starts
   // at the current `input_index_`.  Returns RegExp::kInternalRegExpSuccess if
@@ -849,6 +918,9 @@ class NfaInterpreter {
       best_match_thread_ = std::nullopt;
     }
 
+    if constexpr (sizeof(Character) == 1) {
+      if (!SkipToPrefix()) return RegExp::kInternalRegExpSuccess;
+    }
     active_threads_.Add(NewEmptyThread(0), zone_);
 
     if (only_captureless_lookbehinds_) {
