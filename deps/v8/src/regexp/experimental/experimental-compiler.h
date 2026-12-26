@@ -25,8 +25,9 @@ class ExperimentalRegExpCompiler final : public AllStatic {
   // Compile regexp into a bytecode program.  The regexp must be handlable by
   // the experimental engine; see`CanBeHandled`.  The program is returned as a
   // ZoneList backed by the same Zone that is used in the RegExpTree argument.
-  static ZoneList<RegExpInstruction> Compile(RegExpTree* tree,
-                                             RegExpFlags flags, Zone* zone);
+  static ZoneList<RegExpInstruction> Compile(Isolate* isolate,
+                                              RegExpTree* tree,
+                                              RegExpFlags flags, Zone* zone);
 };
 
 }  // namespace internal

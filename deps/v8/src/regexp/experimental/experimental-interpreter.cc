@@ -336,7 +336,7 @@ class NfaInterpreter {
   NfaInterpreter(Isolate* isolate, RegExp::CallOrigin call_origin,
                  Tagged<TrustedByteArray> bytecode,
                  int register_count_per_match, Tagged<String> input,
-                 int32_t input_index, Zone* zone)
+                 int32_t input_index, bool multiple_matches, Zone* zone)
       : isolate_(isolate),
         call_origin_(call_origin),
         bytecode_object_(bytecode),
@@ -433,7 +433,14 @@ class NfaInterpreter {
       }
     }
 
-    // Iniitializes the lookaround truth table and required allocators.
+    // The streaming lookbehind path assumes a single search from zero.
+    // Resumed or batched searches must also observe the preceding prefix.
+    if (!lookarounds_.is_empty() && (input_index != 0 || multiple_matches) &&
+        v8_flags.experimental_regexp_engine_capture_group_opt) {
+      only_captureless_lookbehinds_ = false;
+    }
+
+    // Initializes the lookaround truth table and required allocators.
     if (only_captureless_lookbehinds_) {
       lookbehind_table_.emplace(lookarounds_.length(), zone_);
       lookbehind_table_->AddBlock(false, lookarounds_.length(), zone_);
@@ -680,6 +687,8 @@ class NfaInterpreter {
       main_thread = *best_match_thread_;
     }
 
+    // A lookbehind captures in reverse. Resume the next match forwards.
+    reverse_ = false;
     return RegExp::kInternalRegExpSuccess;
   }
 
@@ -1555,16 +1564,17 @@ int ExperimentalRegExpInterpreter::FindMatches(
   DCHECK(input->IsFlat());
   DisallowGarbageCollection no_gc;
 
+  bool multiple_matches = output_register_count / register_count_per_match > 1;
   if (input->GetFlatContent(no_gc).IsOneByte()) {
     NfaInterpreter<uint8_t> interpreter(isolate, call_origin, bytecode,
                                         register_count_per_match, input,
-                                        start_index, zone);
+                                        start_index, multiple_matches, zone);
     return interpreter.FindMatches(output_registers, output_register_count);
   } else {
     DCHECK(input->GetFlatContent(no_gc).IsTwoByte());
     NfaInterpreter<base::uc16> interpreter(isolate, call_origin, bytecode,
                                            register_count_per_match, input,
-                                           start_index, zone);
+                                           start_index, multiple_matches, zone);
     return interpreter.FindMatches(output_registers, output_register_count);
   }
 }

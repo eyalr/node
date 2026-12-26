@@ -99,7 +99,7 @@ std::optional<CompilationResult> CompileImpl(
   }
 
   ZoneList<RegExpInstruction> bytecode = ExperimentalRegExpCompiler::Compile(
-      parse_result.tree, JSRegExp::AsRegExpFlags(re_data->flags()), &zone);
+      isolate, parse_result.tree, flags, &zone);
 
   CompilationResult result;
   result.bytecode = VectorToByteArray(isolate, bytecode.ToVector());
