@@ -40,7 +40,7 @@ for (const [encoding, method, length] of [
     res.end(method === 'write' ? null : body, common.mustCall((err) => {
       assert.strictEqual(err, null);
       events.push('end');
-      const split = encoding === 'utf8' && length > 65535 && method !== 'end';
+      const split = encoding === 'utf8' && length > 65535;
       assert.strictEqual(separate, split);
     }));
   }));
