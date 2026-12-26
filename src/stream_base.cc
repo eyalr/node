@@ -200,6 +200,17 @@ int StreamBase::FinishWrite(const v8::FunctionCallbackInfo<v8::Value>& args,
 
 namespace {
 
+// For long UTF-8 strings use the exact byte count instead of reserving
+// three bytes per UTF-16 code unit.
+v8::Maybe<size_t> StringStorageSize(Isolate* isolate,
+                                    Local<String> string,
+                                    enum encoding enc) {
+  if (enc == UTF8 && string->Length() > 65535) {
+    return StringBytes::Size(isolate, string, enc);
+  }
+  return StringBytes::StorageSize(isolate, string, enc);
+}
+
 // Same as StringBytes::Write(), but copies one-byte strings out with
 // String::WriteOneByte(), which does not flatten them: strings written to a
 // stream are often built by concatenation (e.g. HTTP headers) and not used
@@ -277,11 +288,7 @@ int StreamBase::Writev(const FunctionCallbackInfo<Value>& args) {
         return -1;
       enum encoding encoding = ParseEncoding(isolate, next_chunk);
       size_t chunk_size;
-      if ((encoding == UTF8 &&
-             string->Length() > 65535 &&
-             !StringBytes::Size(isolate, string, encoding).To(&chunk_size)) ||
-              !StringBytes::StorageSize(isolate, string, encoding)
-                  .To(&chunk_size)) {
+      if (!StringStorageSize(isolate, string, encoding).To(&chunk_size)) {
         return -1;
       }
       storage_size += chunk_size;
@@ -404,14 +411,8 @@ int StreamBase::WriteString(const FunctionCallbackInfo<Value>& args) {
   if (args[2]->IsObject())
     send_handle_obj = args[2].As<Object>();
 
-  // Compute the size of the storage that the string will be written into.
-  // For UTF8 strings that are very long, go ahead and take the hit for
-  // computing their actual size, rather than tripling the storage.
   size_t storage_size;
-  if ((enc == UTF8 &&
-         string->Length() > 65535 &&
-         !StringBytes::Size(isolate, string, enc).To(&storage_size)) ||
-          !StringBytes::StorageSize(isolate, string, enc).To(&storage_size)) {
+  if (!StringStorageSize(isolate, string, enc).To(&storage_size)) {
     return -1;
   }
 
