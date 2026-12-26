@@ -328,6 +328,12 @@ void StopHeapProfile(const FunctionCallbackInfo<Value>& args) {
   }
 }
 
+static void IsExternalString(const FunctionCallbackInfo<Value>& args) {
+  CHECK_EQ(args.Length(), 1);
+  CHECK(args[0]->IsString());
+  args.GetReturnValue().Set(args[0].As<String>()->IsExternal());
+}
+
 static void IsStringOneByteRepresentation(
     const FunctionCallbackInfo<Value>& args) {
   CHECK_EQ(args.Length(), 1);
@@ -815,6 +821,8 @@ void Initialize(Local<Object> target,
     NODE_DEFINE_CONSTANT(target, kSamplingIncludeObjectsCollectedByMinorGC);
   }
 
+  SetMethodNoSideEffect(context, target, "isExternalString", IsExternalString);
+
   // Export symbols used by v8.isStringOneByteRepresentation()
   SetFastMethodNoSideEffect(context,
                             target,
@@ -858,6 +866,7 @@ void RegisterExternalReferences(ExternalReferenceRegistry* registry) {
   registry->Register(GCProfiler::Start);
   registry->Register(GCProfiler::Stop);
   registry->Register(GetCppHeapStatistics);
+  registry->Register(IsExternalString);
   registry->Register(IsStringOneByteRepresentation);
   registry->Register(fast_is_string_one_byte_representation_);
   registry->Register(StartCpuProfile);
