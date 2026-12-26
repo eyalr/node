@@ -5,7 +5,7 @@ require('../common');
 const assert = require('node:assert/strict');
 const { stripVTControlCharacters } = require('node:util');
 const AssertionError = require('internal/assert/assertion_error');
-const { myersDiff } = require('internal/assert/myers_diff');
+const { myersDiff, printMyersDiff, printReplacementDiff } = require('internal/assert/myers_diff');
 
 assert.deepStrictEqual(myersDiff([], []), []);
 assert.deepStrictEqual(myersDiff([], ['removed']), [[-1, 'removed']]);
@@ -18,12 +18,27 @@ assert.deepStrictEqual(
 {
   const actual = ['a', 'b', 'a'];
   const expected = ['b', 'a', 'b'];
-  // 13 working slots and 4 history slots through edit depth 2.
-  assert.strictEqual(myersDiff(actual, expected, false, 67), undefined);
+  // The final search level only needs the three slots in the completed rows.
+  assert.strictEqual(myersDiff(actual, expected, false, 11), undefined);
   assert.deepStrictEqual(
-    myersDiff(actual, expected, false, 68),
+    myersDiff(actual, expected, false, 12),
     [[-1, 'b'], [0, 'a'], [0, 'b'], [1, 'a']],
   );
+}
+
+{
+  // Search and backtrack across several history buffers.
+  const actual = Array.from({ length: 32 }, (_, i) => `actual ${i}`);
+  const expected = Array.from({ length: 32 }, (_, i) => `expected ${i}`);
+  const script = [
+    ...expected.map((line) => [-1, line]).reverse(),
+    ...actual.map((line) => [1, line]).reverse(),
+  ];
+  assert.deepStrictEqual(myersDiff(actual, expected), script);
+  for (const operator of ['strictEqual', 'partialDeepStrictEqual']) {
+    assert.strictEqual(printReplacementDiff(actual, expected, operator),
+                       printMyersDiff(script, operator).message);
+  }
 }
 
 {
