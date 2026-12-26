@@ -6,28 +6,42 @@ const net = require('net');
 
 // A large first string should reach the socket without a prefixed header.
 // The separate header must still use the encoding of the original write.
-for (const encoding of ['utf8', 'latin1']) {
-  const body = 'x'.repeat(65536);
+for (const [encoding, method, length] of [
+  ['utf8', 'write', 65536],
+  ['latin1', 'write', 65536],
+  ['utf8', 'end', 65536],
+  ['utf8', 'strict', 65536],
+  ['utf8', 'strict', 65535],
+  ['latin1', 'strict', 65536],
+]) {
+  const body = 'x'.repeat(length);
   const server = http.createServer(common.mustCall((req, res) => {
     res.sendDate = false;
     res.setHeader('X-Name', 'café');
-    res.setHeader('Content-Length', body.length);
+    if (method !== 'end')
+      res.setHeader('Content-Length', body.length);
+    res.strictContentLength = method === 'strict';
     const socket = res.socket;
     socket.setDefaultEncoding(encoding);
     const write = socket.write;
     let separate = false;
-    let written = false;
+    const events = [];
     socket.write = function(chunk, ...args) {
       if (chunk === body)
         separate = true;
       return write.call(this, chunk, ...args);
     };
-    res.write(body, common.mustCall(() => {
-      written = true;
+    if (method === 'write') {
+      res.write(body, common.mustCall(() => events.push('write')));
+    }
+    res.on('finish', common.mustCall(() => {
+      assert.deepStrictEqual(events, method === 'write' ? ['write', 'end'] : ['end']);
     }));
-    res.end(common.mustCall(() => {
-      assert.strictEqual(written, true);
-      assert.strictEqual(separate, encoding === 'utf8');
+    res.end(method === 'write' ? null : body, common.mustCall((err) => {
+      assert.strictEqual(err, null);
+      events.push('end');
+      const split = encoding === 'utf8' && length > 65535 && method !== 'end';
+      assert.strictEqual(separate, split);
     }));
   }));
 
