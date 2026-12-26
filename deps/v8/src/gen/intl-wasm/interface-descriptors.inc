@@ -1415,8 +1415,8 @@ class TypedArrayMergeSortDescriptor : public StaticCallInterfaceDescriptor<Typed
  public:
   INTERNAL_DESCRIPTOR()
   SANDBOXING_MODE(kSandboxed)
-  DEFINE_RESULT_AND_PARAMETERS(1, kSource, kFrom, kTo, kTarget, kArray, kComparefn)
-  DEFINE_RESULT_AND_PARAMETER_TYPES(MachineType::AnyTagged(), MachineType::TaggedPointer(), MachineTypeOf<UintPtrT>::value, MachineTypeOf<UintPtrT>::value, MachineType::TaggedPointer(), MachineType::TaggedPointer(), MachineType::TaggedPointer())
+  DEFINE_RESULT_AND_PARAMETERS(1, kWork, kScratch, kFrom, kTo, kComparefn)
+  DEFINE_RESULT_AND_PARAMETER_TYPES(MachineType::AnyTagged(), MachineType::TaggedPointer(), MachineType::TaggedPointer(), MachineTypeOf<UintPtrT>::value, MachineTypeOf<UintPtrT>::value, MachineType::TaggedPointer())
   DECLARE_DEFAULT_DESCRIPTOR(TypedArrayMergeSortDescriptor)
 };
 

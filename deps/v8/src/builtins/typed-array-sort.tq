@@ -10,8 +10,7 @@ const kBuiltinNameSort: constexpr string = '%TypedArray%.prototype.sort';
 extern runtime TypedArraySortFast(Context, JSAny): JSTypedArray;
 
 transitioning macro CallCompare(
-    implicit context: Context, array: JSTypedArray, comparefn: Callable)(
-    a: JSAny, b: JSAny): Number {
+    implicit context: Context, comparefn: Callable)(a: JSAny, b: JSAny): Number {
   // a. Let v be ? ToNumber(? Call(comparefn, undefined, x, y)).
   const v: Number = ToNumber_Inline(Call(context, comparefn, Undefined, a, b));
 
@@ -22,57 +21,53 @@ transitioning macro CallCompare(
   return v;
 }
 
-// Merges two sorted runs [from, middle) and [middle, to)
-// from "source" into "target".
+// Merges two sorted runs [from, middle) and [middle, to) in work.
 transitioning macro TypedArrayMerge(
-    implicit context: Context, array: JSTypedArray, comparefn: Callable)(
-    source: FixedArray, from: uintptr, middle: uintptr, to: uintptr,
-    target: FixedArray): void {
-  let left: uintptr = from;
-  let right: uintptr = middle;
+    implicit context: Context, comparefn: Callable)(
+    work: FixedArray, scratch: FixedArray, from: uintptr, middle: uintptr,
+    to: uintptr): void {
+  const leftLength = middle - from;
+  for (let i: uintptr = 0; i < leftLength; ++i) {
+    scratch.objects[i] = work.objects[from + i];
+  }
 
-  for (let targetIndex: uintptr = from; targetIndex < to; ++targetIndex) {
-    if (left < middle && right >= to) {
-      // If the left run has elements, but the right does not, we take
-      // from the left.
-      target.objects[targetIndex] = source.objects[left++];
-    } else if (left < middle) {
-      // If both have elements, we need to compare.
-      const leftElement = UnsafeCast<JSAny>(source.objects[left]);
-      const rightElement = UnsafeCast<JSAny>(source.objects[right]);
-      if (CallCompare(leftElement, rightElement) <= 0) {
-        target.objects[targetIndex] = leftElement;
-        left++;
-      } else {
-        target.objects[targetIndex] = rightElement;
-        right++;
-      }
+  let left: uintptr = 0;
+  let right = middle;
+  let targetIndex = from;
+  while (left < leftLength && right < to) {
+    // The gap before the unread right run equals the remaining left length.
+    const leftElement = UnsafeCast<JSAny>(scratch.objects[left]);
+    const rightElement = UnsafeCast<JSAny>(work.objects[right]);
+    if (CallCompare(leftElement, rightElement) <= 0) {
+      work.objects[targetIndex++] = leftElement;
+      left++;
     } else {
-      // No elements on the left, but the right does, so we take
-      // from the right.
-      dcheck(left == middle);
-      target.objects[targetIndex] = source.objects[right++];
+      work.objects[targetIndex++] = rightElement;
+      right++;
     }
+  }
+
+  // If the left run is exhausted, the remaining right run is already in place.
+  while (left < leftLength) {
+    work.objects[targetIndex++] = scratch.objects[left++];
   }
 }
 
 transitioning builtin TypedArrayMergeSort(
-    implicit context: Context)(source: FixedArray, from: uintptr, to: uintptr,
-    target: FixedArray, array: JSTypedArray, comparefn: Callable): JSAny {
+    implicit context: Context)(work: FixedArray, scratch: FixedArray,
+    from: uintptr, to: uintptr, comparefn: Callable): JSAny {
   dcheck(to - from > 1);
   const middle: uintptr = from + ((to - from) >>> 1);
 
-  // On the next recursion step source becomes target and vice versa.
-  // This saves the copy of the relevant range from the original
-  // array into a work array on each recursion step.
+  // Each merge uses scratch only after both recursive calls have returned.
   if (middle - from > 1) {
-    TypedArrayMergeSort(target, from, middle, source, array, comparefn);
+    TypedArrayMergeSort(work, scratch, from, middle, comparefn);
   }
   if (to - middle > 1) {
-    TypedArrayMergeSort(target, middle, to, source, array, comparefn);
+    TypedArrayMergeSort(work, scratch, middle, to, comparefn);
   }
 
-  TypedArrayMerge(source, from, middle, to, target);
+  TypedArrayMerge(work, scratch, from, middle, to);
 
   return Undefined;
 }
@@ -102,19 +97,17 @@ transitioning macro TypedArraySortCommon(
   const accessor: TypedArrayAccessor =
       GetTypedArrayAccessor(array.elements_kind);
 
-  // Prepare the two work arrays. All numbers are converted to tagged
-  // objects first, and merge sorted between the two FixedArrays.
-  // The result is then written back into the JSTypedArray.
-  const work1: FixedArray = AllocateZeroedFixedArray(Convert<intptr>(len));
-  const work2: FixedArray = AllocateZeroedFixedArray(Convert<intptr>(len));
+  // Snapshot the tagged values before running any comparator calls. Scratch
+  // holds the largest left run, which has floor(len / 2) elements.
+  const work: FixedArray = AllocateZeroedFixedArray(Convert<intptr>(len));
+  const scratch: FixedArray =
+      AllocateZeroedFixedArray(Convert<intptr>(len >>> 1));
 
   for (let i: uintptr = 0; i < len; ++i) {
-    const element: Numeric = accessor.LoadNumeric(array, i);
-    work1.objects[i] = element;
-    work2.objects[i] = element;
+    work.objects[i] = accessor.LoadNumeric(array, i);
   }
 
-  TypedArrayMergeSort(work2, 0, len, work1, array, comparefn);
+  TypedArrayMergeSort(work, scratch, 0, len, comparefn);
 
   // If this is TypedArray.prototype.sort, reload the length; it's possible the
   // backing ArrayBuffer has been resized to be OOB or detached, in which case
@@ -141,10 +134,10 @@ transitioning macro TypedArraySortCommon(
         LoadJSTypedArrayLengthAndValidate(array, access) otherwise unreachable);
   }
 
-  // work1 contains the sorted numbers. Write them back.
+  // Write the sorted numbers back.
   for (let i: uintptr = 0; i < writebackLen; ++i) {
     accessor.StoreNumeric(
-        context, array, i, UnsafeCast<Numeric>(work1.objects[i]));
+        context, array, i, UnsafeCast<Numeric>(work.objects[i]));
   }
 
   return array;
