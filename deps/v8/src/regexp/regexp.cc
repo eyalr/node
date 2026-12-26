@@ -1418,6 +1418,15 @@ int32_t* RegExpGlobalExecRunner::FetchNext() {
     int32_t* last_match =
         &register_array_[(current_match_index_ - 1) * registers_per_match_];
     int last_end_index = last_match[1];
+    int last_start_index = last_match[0];
+    if (last_start_index == last_end_index) {
+      // Zero-length match. Advance by one code point.
+      last_end_index = AdvanceZeroLength(last_end_index);
+    }
+    if (static_cast<uint32_t>(last_end_index) > subject_->length()) {
+      num_matches_ = 0;  // Signal failed match.
+      return nullptr;
+    }
 
     switch (regexp_data_->type_tag()) {
       case RegExpData::Type::ATOM:
@@ -1436,15 +1445,6 @@ int32_t* RegExpGlobalExecRunner::FetchNext() {
         break;
       }
       case RegExpData::Type::IRREGEXP: {
-        int last_start_index = last_match[0];
-        if (last_start_index == last_end_index) {
-          // Zero-length match. Advance by one code point.
-          last_end_index = AdvanceZeroLength(last_end_index);
-        }
-        if (static_cast<uint32_t>(last_end_index) > subject_->length()) {
-          num_matches_ = 0;  // Signal failed match.
-          return nullptr;
-        }
         num_matches_ = RegExpImpl::IrregexpExecRaw(
             isolate_, TrustedCast<IrRegExpData>(regexp_data_), subject_,
             last_end_index, register_array_, register_array_size_);
