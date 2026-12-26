@@ -490,20 +490,15 @@ class NfaInterpreter {
 
       if (!FoundMatch()) break;
 
-      base::Vector<int> registers;
-
-      err_code = GetFilteredRegisters(*best_match_thread_, registers);
+      err_code = WriteRegisters(*best_match_thread_, output_registers);
       if (err_code != RegExp::kInternalRegExpSuccess) {
         return err_code;
       }
 
-      output_registers =
-          std::copy(registers.begin(), registers.end(), output_registers);
-
+      const int match_begin = output_registers[0];
+      const int match_end = output_registers[1];
+      output_registers += register_count_per_match_;
       ++match_num;
-
-      const int match_begin = registers[0];
-      const int match_end = registers[1];
       DCHECK_LE(match_begin, match_end);
       const int match_length = match_end - match_begin;
       if (match_length != 0) {
@@ -1345,8 +1340,8 @@ class NfaInterpreter {
     }
   }
 
-  V8_WARN_UNUSED_RESULT int GetFilteredRegisters(
-      InterpreterThread main_thread, base::Vector<int>& filtered_registers) {
+  V8_WARN_UNUSED_RESULT int WriteRegisters(InterpreterThread main_thread,
+                                          int32_t* output_registers) {
     if (!only_captureless_lookbehinds_) {
       int err_code = FillLookaroundCaptures(main_thread);
       if (err_code != RegExp::kInternalRegExpSuccess) {
@@ -1357,14 +1352,16 @@ class NfaInterpreter {
     base::Vector<int> registers = GetRegisterArray(main_thread);
 
     if (filter_groups_pc_.has_value()) {
-      filtered_registers = base::Vector<int>(
-          NewRegisterArray(kUndefinedRegisterValue), register_count_per_match_);
+      base::Vector<int> filtered_registers(output_registers,
+                                           register_count_per_match_);
+      std::fill(filtered_registers.begin(), filtered_registers.end(),
+                kUndefinedRegisterValue);
 
       filtered_registers[0] = registers[0];
       filtered_registers[1] = registers[1];
 
-      filtered_registers = FilterGroups::Filter(
-          *filter_groups_pc_, GetRegisterArray(main_thread),
+      FilterGroups::Filter(
+          *filter_groups_pc_, registers,
           GetQuantifierClockArray(main_thread),
           GetCaptureClockArray(main_thread),
           only_captureless_lookbehinds_
@@ -1372,7 +1369,7 @@ class NfaInterpreter {
               : std::optional(GetLookaroundClockArray(main_thread)),
           filtered_registers, bytecode_, filter_stack_);
     } else {
-      filtered_registers = registers;
+      std::copy(registers.begin(), registers.end(), output_registers);
     }
 
     return RegExp::kInternalRegExpSuccess;
