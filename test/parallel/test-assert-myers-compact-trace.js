@@ -5,7 +5,9 @@ require('../common');
 const assert = require('node:assert/strict');
 const { stripVTControlCharacters } = require('node:util');
 const AssertionError = require('internal/assert/assertion_error');
-const { myersDiff, printMyersDiff, printReplacementDiff } = require('internal/assert/myers_diff');
+const { myersDiff, printMyersDiff, printReplacementDiff, printSimpleMyersDiff } =
+  require('internal/assert/myers_diff');
+const colors = require('internal/util/colors');
 
 assert.deepStrictEqual(myersDiff([], []), []);
 assert.deepStrictEqual(myersDiff([], ['removed']), [[-1, 'removed']]);
@@ -23,6 +25,21 @@ assert.deepStrictEqual(
   assert.deepStrictEqual(
     myersDiff(actual, expected, false, 12),
     [[-1, 'b'], [0, 'a'], [0, 'b'], [1, 'a']],
+  );
+}
+
+{
+  const { white, green, red } = colors;
+  assert.strictEqual(printSimpleMyersDiff('axc', 'ayc', 11), undefined);
+  assert.strictEqual(
+    printSimpleMyersDiff('axc', 'ayc', 12),
+    `\n${white}a${white}${green}x${white}${red}y${white}${white}c${white}`,
+  );
+
+  // The character diff operates on UTF-16 code units.
+  assert.strictEqual(
+    printSimpleMyersDiff('a\ud83d\ude00', 'a\ud83d\ude01', 12),
+    `\n${white}a${white}${white}\ud83d${white}${green}\ude00${white}${red}\ude01${white}`,
   );
 }
 
