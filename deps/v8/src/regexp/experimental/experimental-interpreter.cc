@@ -350,8 +350,8 @@ class NfaInterpreter {
         input_index_(input_index),
         clock(0),
         pc_last_input_index_(
-            zone->AllocateArray<LastInputIndex>(bytecode->length()),
-            bytecode->length()),
+            zone->AllocateArray<LastInputIndex>(bytecode_.length()),
+            bytecode_.length()),
         active_threads_(0, zone),
         blocked_threads_(0, zone),
         register_array_allocator_(zone),
