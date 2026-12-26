@@ -84,13 +84,19 @@ base::Vector<const base::uc16> ToCharacterVector<base::uc16>(
 
 class FilterGroups {
  public:
+  struct Frame {
+    int pc;
+    uint64_t max_clock;
+  };
+  using Stack = ZoneVector<Frame>;
+
   static base::Vector<int> Filter(
       int pc, base::Vector<int> registers,
       base::Vector<uint64_t> quantifiers_clocks,
       base::Vector<uint64_t> capture_clocks,
       std::optional<base::Vector<uint64_t>> lookaround_clocks,
       base::Vector<int> filtered_registers,
-      base::Vector<const RegExpInstruction> bytecode, Zone* zone) {
+      base::Vector<const RegExpInstruction> bytecode, Stack& stack) {
     /* Capture groups that were not traversed in the last iteration of a
      * quantifier need to be discarded. In order to determine which groups need
      * to be discarded, the interpreter maintains a clock, an internal count of
@@ -103,28 +109,25 @@ class FilterGroups {
      * last iteration. The structure of the bytecode used is explained in
      * `FilterGroupsCompileVisitor` (experimental-compiler.cc). */
 
-    return FilterGroups(pc, bytecode, zone)
+    return FilterGroups(pc, bytecode, stack)
         .Run(registers, quantifiers_clocks, capture_clocks, lookaround_clocks,
              filtered_registers);
   }
 
  private:
   FilterGroups(int pc, base::Vector<const RegExpInstruction> bytecode,
-               Zone* zone)
-      : pc_(pc),
-        max_clock_(0),
-        pc_stack_(zone),
-        max_clock_stack_(zone),
-        bytecode_(bytecode) {}
+               Stack& stack)
+      : pc_(pc), max_clock_(0), stack_(stack), bytecode_(bytecode) {
+    DCHECK(stack_.empty());
+  }
 
   /* Goes back to the parent node, restoring pc_ and max_clock_. If already at
    * the root of the tree, completes the filtering process. */
   void Up() {
-    if (pc_stack_.size() > 0) {
-      pc_ = pc_stack_.top();
-      max_clock_ = max_clock_stack_.top();
-      pc_stack_.pop();
-      max_clock_stack_.pop();
+    if (!stack_.empty()) {
+      pc_ = stack_.back().pc;
+      max_clock_ = stack_.back().max_clock;
+      stack_.pop_back();
     }
   }
 
@@ -147,18 +150,16 @@ class FilterGroups {
                         base::Vector<uint64_t> capture_clocks_,
                         std::optional<base::Vector<uint64_t>> lookaround_clocks,
                         base::Vector<int> filtered_registers_) {
-    pc_stack_.push(pc_);
-    max_clock_stack_.push(max_clock_);
+    stack_.push_back(Frame{pc_, max_clock_});
 
-    while (!pc_stack_.empty()) {
+    while (!stack_.empty()) {
       auto instr = bytecode_[pc_];
       switch (instr.opcode) {
         case RegExpInstruction::FILTER_CHILD:
           // We only need to come back for the next instructions if we are at
           // the end of the node.
           if (!IsAtNodeEnd()) {
-            pc_stack_.push(pc_ + 1);
-            max_clock_stack_.push(max_clock_);
+            stack_.push_back(Frame{pc_ + 1, max_clock_});
           }
 
           // Enter the child's node.
@@ -231,8 +232,7 @@ class FilterGroups {
   uint64_t max_clock_;
 
   // Stores pc_ and max_clock_ when the interpreter enters a node.
-  ZoneStack<int> pc_stack_;
-  ZoneStack<uint64_t> max_clock_stack_;
+  Stack& stack_;
 
   base::Vector<const RegExpInstruction> bytecode_;
 };
@@ -1370,7 +1370,7 @@ class NfaInterpreter {
           only_captureless_lookbehinds_
               ? std::nullopt
               : std::optional(GetLookaroundClockArray(main_thread)),
-          filtered_registers, bytecode_, zone_);
+          filtered_registers, bytecode_, filter_stack_);
     } else {
       filtered_registers = registers;
     }
@@ -1543,6 +1543,10 @@ class NfaInterpreter {
   uint64_t memory_consumption_per_thread_;
 
   Zone* zone_;
+
+  // Filtering drains the stack. Keep its capacity for the next match
+  // in this batch instead of allocating new stacks in the zone.
+  FilterGroups::Stack filter_stack_{zone_};
 };
 
 }  // namespace
