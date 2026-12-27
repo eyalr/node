@@ -1,0 +1,33 @@
+--- a/deps/v8/src/objects/ordered-hash-table.cc
++++ b/deps/v8/src/objects/ordered-hash-table.cc
+@@ -291,6 +291,30 @@
+ 
+   DisallowGarbageCollection no_gc;
+ 
++  // Reconstructed control. Copy full dense maps once, then rebuild the
++  // bucket index before returning so no chain ever has two owners.
++  if constexpr (std::is_same_v<Derived, OrderedHashMap>) {
++    static_assert(kLoadFactor == 2);
++    const int capacity = table->Capacity();
++    if (capacity >= 1024 && table->NumberOfElements() == capacity &&
++        new_buckets == capacity) {
++      const int start = HashTableStartIndex();
++      new_table->CopyElements(isolate, start + new_buckets, *table,
++                              start + table->NumberOfBuckets(),
++                              capacity * kEntrySize, UPDATE_WRITE_BARRIER);
++      for (int i = 0; i < capacity; ++i) {
++        const int index = new_table->EntryToIndexRaw(i);
++        const auto hash = Object::GetHash(new_table->get(index));
++        const int bucket = start + (Smi::ToInt(hash) & (new_buckets - 1));
++        new_table->set(index + kChainOffset, new_table->get(bucket));
++        new_table->set(bucket, Smi::FromInt(i));
++      }
++      new_table->SetNumberOfElements(capacity);
++      table->SetNextTable(*new_table);
++      return new_table_candidate;
++    }
++  }
++
+   for (InternalIndex old_entry : table->IterateEntries()) {
+     int old_entry_raw = old_entry.as_int();
+     Tagged<Object> key = table->KeyAt(old_entry);

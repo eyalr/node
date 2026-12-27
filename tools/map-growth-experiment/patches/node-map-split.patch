@@ -1,0 +1,174 @@
+--- a/deps/v8/src/objects/ordered-hash-table.h
++++ b/deps/v8/src/objects/ordered-hash-table.h
+@@ -325,6 +325,11 @@
+  public:
+   DECL_PRINTER(OrderedHashMap)
+ 
++  // Split this many old chains after each batch of appended entries.
++  static constexpr int kSplitBatch = 128;
++  static constexpr int kFirstSplitSize = 1024;
++  void SplitNextBatch(Isolate* isolate);
++
+   // Returns a value if the OrderedHashMap contains the key, otherwise
+   // returns undefined.
+   static MaybeHandle<OrderedHashMap> Add(Isolate* isolate,
+--- a/deps/v8/src/objects/ordered-hash-table.cc
++++ b/deps/v8/src/objects/ordered-hash-table.cc
+@@ -291,6 +291,30 @@
+ 
+   DisallowGarbageCollection no_gc;
+ 
++  // If no entries have been deleted, their insertion indices and links
++  // remain valid after copying. Both children temporarily share the parent's
++  // chain. Lookups still check key equality and new entries prepend normally.
++  if constexpr (std::is_same_v<Derived, OrderedHashMap>) {
++    static_assert(kLoadFactor == 2);
++    int old_capacity = table->Capacity();
++    if (old_capacity >= OrderedHashMap::kFirstSplitSize &&
++        table->NumberOfElements() == old_capacity &&
++        new_buckets == old_capacity) {
++      int old_buckets = table->NumberOfBuckets();
++      int start = HashTableStartIndex();
++      new_table->CopyElements(isolate, start, *table, start, old_buckets,
++                              SKIP_WRITE_BARRIER);
++      new_table->CopyElements(isolate, start + old_buckets, *table, start,
++                              old_buckets, SKIP_WRITE_BARRIER);
++      new_table->CopyElements(isolate, start + new_buckets, *table,
++                              start + old_buckets, old_capacity * kEntrySize,
++                              UPDATE_WRITE_BARRIER);
++      new_table->SetNumberOfElements(old_capacity);
++      table->SetNextTable(*new_table);
++      return new_table_candidate;
++    }
++  }
++
+   for (InternalIndex old_entry : table->IterateEntries()) {
+     int old_entry_raw = old_entry.as_int();
+     Tagged<Object> key = table->KeyAt(old_entry);
+@@ -434,6 +458,68 @@
+   DCHECK(IsSmi(hash));
+   DCHECK_GE(Cast<Smi>(hash).value(), 0);
+   return hash.ptr();
++}
++
++namespace {
++
++// Each child may have a private prefix added since growth. Partition only
++// their common suffix, preserving the insertion indices and all prefixes.
++// An eager rebuild produces disjoint chains and needs no work.
++template <typename Read, typename Write, typename Side>
++void SplitMapChains(int low, int high, int boundary, int chain_start,
++                    int stride, Read read, Write write, Side side) {
++  int link[2] = {low, high};
++  for (int& pos : link) {
++    while (read(pos) >= boundary) {
++      pos = chain_start + stride * read(pos);
++    }
++  }
++  int entry = read(link[0]);
++  if (entry < 0 || entry != read(link[1])) return;
++  while (entry >= 0) {
++    int chain = chain_start + stride * entry;
++    int next = read(chain);
++    int child = side(entry);
++    if (child >= 0) {
++      write(link[child], entry);
++      link[child] = chain;
++    }
++    entry = next;
++  }
++  write(link[0], -1);
++  write(link[1], -1);
++}
++
++}  // namespace
++
++void OrderedHashMap::SplitNextBatch(Isolate* isolate) {
++  DisallowGarbageCollection no_gc;
++  DCHECK(!IsObsolete());
++  static_assert(kNotFound == -1);
++  static_assert(kFirstSplitSize >= 2 * kSplitBatch);
++  const int buckets = NumberOfBuckets();
++  const int used = UsedCapacity();
++  const int first = used + 1 - buckets - kSplitBatch;
++  const int half = buckets / 2;
++  if (buckets < kFirstSplitSize || first < 0 || first >= half) return;
++  DCHECK_EQ(0, (used + 1) % kSplitBatch);
++  DCHECK_LE(first + kSplitBatch, half);
++
++  // UsedCapacity counts holes, so deletes never move this schedule back.
++  // All old pairs have been split by the time the table is 75% full.
++  auto read = [&](int pos) { return Smi::ToInt(get(pos)); };
++  auto write = [&](int pos, int entry) { set(pos, Smi::FromInt(entry)); };
++  auto side = [&](int entry) {
++    Tagged<Object> key = KeyAt(InternalIndex(entry));
++    if (IsHashTableHole(key, isolate)) return -1;
++    return (Smi::ToInt(Object::GetHash(key)) & half) != 0 ? 1 : 0;
++  };
++  const int chain_start = HashTableStartIndex() + buckets + kChainOffset;
++  for (int i = first; i < first + kSplitBatch; ++i) {
++    const int low = HashTableStartIndex() + i;
++    SplitMapChains(low, low + half, buckets, chain_start, kEntrySize, read,
++                   write, side);
++  }
+ }
+ 
+ MaybeHandle<OrderedHashMap> OrderedHashMap::Add(Isolate* isolate,
+@@ -463,6 +549,9 @@
+   }
+   DisallowGarbageCollection no_gc;
+   Tagged<OrderedHashMap> raw_table = *table;
++  if ((raw_table->UsedCapacity() + 1) % kSplitBatch == 0) {
++    raw_table->SplitNextBatch(isolate);
++  }
+   // Read the existing bucket values.
+   int bucket = raw_table->HashToBucket(hash);
+   int previous_entry = raw_table->HashToEntryRaw(hash);
+--- a/deps/v8/src/runtime/runtime.h
++++ b/deps/v8/src/runtime/runtime.h
+@@ -108,6 +108,7 @@
+ 
+ #define FOR_EACH_INTRINSIC_COLLECTIONS(F, I) \
+   F(MapGrow, 1, 1)                           \
++  F(MapSplitNextBatch, 1, 1)                 \
+   F(MapShrink, 1, 1)                         \
+   F(OrderedHashSetGrow, 2, 1)                \
+   F(SetGrow, 1, 1)                           \
+--- a/deps/v8/src/runtime/runtime-collections.cc
++++ b/deps/v8/src/runtime/runtime-collections.cc
+@@ -79,6 +79,13 @@
+   Handle<OrderedHashMap> table(Cast<OrderedHashMap>(holder->table()), isolate);
+   table = OrderedHashMap::Shrink(isolate, table);
+   holder->set_table(*table);
++  return ReadOnlyRoots(isolate).undefined_value();
++}
++
++RUNTIME_FUNCTION(Runtime_MapSplitNextBatch) {
++  SealHandleScope shs(isolate);
++  DCHECK_EQ(1, args.length());
++  Cast<OrderedHashMap>(args[0])->SplitNextBatch(isolate);
+   return ReadOnlyRoots(isolate).undefined_value();
+ }
+ 
+--- a/deps/v8/src/builtins/builtins-collections-gen.cc
++++ b/deps/v8/src/builtins/builtins-collections-gen.cc
+@@ -1846,6 +1846,19 @@
+     const TNode<CollectionType> table, const TNode<IntPtrT> hash,
+     const TNode<IntPtrT> number_of_buckets, const TNode<IntPtrT> occupancy,
+     const ApplyAtEntry<CollectionType>& store_at_new_entry) {
++  if constexpr (std::is_same_v<CollectionType, OrderedHashMap>) {
++    Label ready(this);
++    const int mask = OrderedHashMap::kSplitBatch - 1;
++    GotoIfNot(WordEqual(WordAnd(occupancy, IntPtrConstant(mask)),
++                        IntPtrConstant(mask)),
++              &ready);
++    GotoIf(IntPtrLessThan(number_of_buckets,
++                          IntPtrConstant(OrderedHashMap::kFirstSplitSize)),
++           &ready);
++    CallRuntime(Runtime::kMapSplitNextBatch, NoContextConstant(), table);
++    Goto(&ready);
++    BIND(&ready);
++  }
+   const TNode<IntPtrT> bucket =
+       WordAnd(hash, IntPtrSub(number_of_buckets, IntPtrConstant(1)));
+   TNode<Smi> bucket_entry = CAST(UnsafeLoadFixedArrayElement(
