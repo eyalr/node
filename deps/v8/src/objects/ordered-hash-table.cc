@@ -4,6 +4,8 @@
 
 #include "src/objects/ordered-hash-table.h"
 
+#include "absl/base/prefetch.h"
+
 #include "src/execution/isolate.h"
 #include "src/heap/heap-inl.h"
 #include "src/objects/internal-index.h"
@@ -291,27 +293,69 @@ HandleType<Derived>::MaybeType OrderedHashTable<Derived, entrysize>::Rehash(
 
   DisallowGarbageCollection no_gc;
 
-  for (InternalIndex old_entry : table->IterateEntries()) {
-    int old_entry_raw = old_entry.as_int();
-    Tagged<Object> key = table->KeyAt(old_entry);
-    if (IsHashTableHole(key, isolate)) {
-      table->SetRemovedIndexAt(removed_holes_index++, old_entry_raw);
-      continue;
-    }
+  // Split the prefetch loop from the ordinary rebuild so small and likely
+  // cache-local tables have no per-entry lookahead check.
+  constexpr int kAhead = 16;
+  auto rebuild_entries = [&]<bool kPrefetch>(int begin, int end) {
+    for (int old_entry_raw = begin; old_entry_raw < end; ++old_entry_raw) {
+      InternalIndex old_entry(old_entry_raw);
+      if constexpr (kPrefetch) {
+        Tagged<Object> future =
+            table->KeyAt(InternalIndex(old_entry_raw + kAhead));
+        if (IsHeapObject(future)) {
+          absl::PrefetchToLocalCache(reinterpret_cast<const void*>(future.ptr()));
+        }
+      }
+      Tagged<Object> key = table->KeyAt(old_entry);
+      if (IsHashTableHole(key, isolate)) {
+        table->SetRemovedIndexAt(removed_holes_index++, old_entry_raw);
+        continue;
+      }
 
-    Tagged<Object> hash = Object::GetHash(key);
-    int bucket = Smi::ToInt(hash) & (new_buckets - 1);
-    Tagged<Object> chain_entry = new_table->get(HashTableStartIndex() + bucket);
-    new_table->set(HashTableStartIndex() + bucket, Smi::FromInt(new_entry));
-    int new_index = new_table->EntryToIndexRaw(new_entry);
-    int old_index = table->EntryToIndexRaw(old_entry_raw);
-    for (int i = 0; i < entrysize; ++i) {
-      Tagged<Object> value = table->get(old_index + i);
-      new_table->set(new_index + i, value);
+      Tagged<Object> hash = Object::GetHash(key);
+      int bucket = Smi::ToInt(hash) & (new_buckets - 1);
+      Tagged<Object> chain_entry = new_table->get(HashTableStartIndex() + bucket);
+      new_table->set(HashTableStartIndex() + bucket, Smi::FromInt(new_entry));
+      int new_index = new_table->EntryToIndexRaw(new_entry);
+      int old_index = table->EntryToIndexRaw(old_entry_raw);
+      for (int i = 0; i < entrysize; ++i) {
+        Tagged<Object> value = table->get(old_index + i);
+        new_table->set(new_index + i, value);
+      }
+      new_table->set(new_index + kChainOffset, chain_entry);
+      ++new_entry;
     }
-    new_table->set(new_index + kChainOffset, chain_entry);
-    ++new_entry;
+  };
+
+  const int used = table->UsedCapacity();
+  int prefetch_end = 0;
+  if constexpr (std::is_same_v<Derived, OrderedHashMap>) {
+    if (new_buckets >= 16384 && new_buckets == table->NumberOfElements() &&
+        table->NumberOfDeletedElements() == 0) {
+      const auto scattered_keys = [&] {
+        const int starts[] = {0, used / 3, 2 * used / 3, used - 4};
+        int distant = 0;
+        for (int start : starts) {
+          Tagged<Object> previous = table->KeyAt(InternalIndex(start));
+          if (!IsHeapObject(previous)) return false;
+          for (int i = start + 1; i < start + 4; ++i) {
+            Tagged<Object> key = table->KeyAt(InternalIndex(i));
+            if (!IsHeapObject(key)) return false;
+            Address a = previous.ptr();
+            Address b = key.ptr();
+            distant += (a < b ? b - a : a - b) >= 4096;
+            previous = key;
+          }
+        }
+        return distant >= 8;
+      };
+      if (scattered_keys()) prefetch_end = used - kAhead;
+    }
+    if (prefetch_end != 0) {
+      rebuild_entries.template operator()<true>(0, prefetch_end);
+    }
   }
+  rebuild_entries.template operator()<false>(prefetch_end, used);
 
   DCHECK_EQ(table->NumberOfDeletedElements(), removed_holes_index);
 
