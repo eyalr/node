@@ -5,7 +5,7 @@ require('../common');
 const assert = require('node:assert/strict');
 const { stripVTControlCharacters } = require('node:util');
 const AssertionError = require('internal/assert/assertion_error');
-const { myersDiff, printMyersDiff, printReplacementDiff, printSimpleMyersDiff } =
+const { myersDiff, printLineMyersDiff, printReplacementDiff, printSimpleMyersDiff } =
   require('internal/assert/myers_diff');
 const colors = require('internal/util/colors');
 
@@ -54,8 +54,44 @@ assert.deepStrictEqual(
   assert.deepStrictEqual(myersDiff(actual, expected), script);
   for (const operator of ['strictEqual', 'partialDeepStrictEqual']) {
     assert.strictEqual(printReplacementDiff(actual, expected, operator),
-                       printMyersDiff(script, operator).message);
+                       printLineMyersDiff(actual, expected, false, Infinity, operator).message);
   }
+}
+
+{
+  const { blue, white, green, red } = colors;
+  const trailing = Array.from({ length: 9 }, (_, i) => `trailing ${i}`);
+  for (const count of [5, 6, 7, 8]) {
+    const leading = Array.from({ length: count }, (_, i) => `leading ${i}`);
+    const actual = [...leading, 'actual', ...trailing];
+    const expected = [...leading, 'expected', ...trailing];
+    const lines = leading.slice(0, 5).map((value) => `${white}  ${value}`);
+    if (count > 7) lines.push(`${blue}...${white}`);
+    if (count === 7) lines.push(`${white}  ${leading[5]}`);
+    if (count > 5) lines.push(`${white}  ${leading[count - 1]}`);
+    lines.push(`${green}+${white} actual`, `${red}-${white} expected`);
+    lines.push(...trailing.slice(0, 5).map((value) => `${white}  ${value}`));
+    assert.deepStrictEqual(printLineMyersDiff(actual, expected, false, Infinity, 'strictEqual'), {
+      message: `\n${lines.join('\n')}`,
+      skipped: count > 7,
+    });
+  }
+}
+
+{
+  // The shortest path follows the common prefix and one edge of the edit grid.
+  const short = ['first', 'second'];
+  const tail = Array.from({ length: 128 }, (_, i) => `extra ${i}`);
+  const long = [...short, ...tail];
+  const common = [[0, 'second'], [0, 'first']];
+  assert.deepStrictEqual(myersDiff(short, long), [
+    ...tail.toReversed().map((item) => [-1, item]),
+    ...common,
+  ]);
+  assert.deepStrictEqual(myersDiff(long, short), [
+    ...tail.toReversed().map((item) => [1, item]),
+    ...common,
+  ]);
 }
 
 {
