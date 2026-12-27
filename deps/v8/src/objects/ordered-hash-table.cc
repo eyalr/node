@@ -4,6 +4,7 @@
 
 #include "src/objects/ordered-hash-table.h"
 
+#include "absl/base/prefetch.h"
 #include "src/execution/isolate.h"
 #include "src/heap/heap-inl.h"
 #include "src/objects/internal-index.h"
@@ -291,8 +292,29 @@ HandleType<Derived>::MaybeType OrderedHashTable<Derived, entrysize>::Rehash(
 
   DisallowGarbageCollection no_gc;
 
+  // Overlap scattered key loads with the current chain rebuild. Only do this
+  // for dense Map growth. Skip lookahead for likely Smi-only maps.
+  constexpr int kAhead = 16;
+  int prefetch_end = 0;
+  if constexpr (std::is_same_v<Derived, OrderedHashMap>) {
+    if (new_buckets >= 16384 && new_buckets == table->NumberOfElements() &&
+        table->NumberOfDeletedElements() == 0 &&
+        (IsHeapObject(table->KeyAt(InternalIndex(0))) ||
+         IsHeapObject(table->KeyAt(InternalIndex(new_buckets - 1))) ||
+         IsHeapObject(table->KeyAt(InternalIndex(new_buckets / 2))))) {
+      prefetch_end = new_buckets - kAhead;
+    }
+  }
+
   for (InternalIndex old_entry : table->IterateEntries()) {
     int old_entry_raw = old_entry.as_int();
+    if (old_entry_raw < prefetch_end) {
+      Tagged<Object> future =
+          table->KeyAt(InternalIndex(old_entry_raw + kAhead));
+      if (IsHeapObject(future)) {
+        absl::PrefetchToLocalCache(reinterpret_cast<const void*>(future.ptr()));
+      }
+    }
     Tagged<Object> key = table->KeyAt(old_entry);
     if (IsHashTableHole(key, isolate)) {
       table->SetRemovedIndexAt(removed_holes_index++, old_entry_raw);
