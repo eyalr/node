@@ -28,12 +28,18 @@ execution, object access, write barriers and GC. These numbers describe
 the model only. The data do not justify shipping either patch.
 
 The original split implementation compiled as three translation units
-and passed a relocatable link. The initial bulk-copy experiment compiled
+and passed a relocatable link. The first bulk-copy control compiled
 separately. A machine restart cleared the temporary build and raw traces.
 The split patch was recovered from the recorded diff. The bulk patch was
 reconstructed from the earlier design. Both apply to the pinned sources.
-The reconstructed bulk patch requires compilation. Neither was linked
+Both recovered patches were compiled again with the generated V8 headers.
+The three split objects passed a relocatable link. Neither patch was linked
 into a complete Node executable. Full Node regression tests remain open.
+
+A second standalone model varied the batch size. With 8, 32 and 128 pairs
+the median insertion cost rose by 66%, 32% and 65% respectively. The
+32-pair case reduced the maximum block time by 23%, but its 99th percentile
+rose by 81%. This reinforces the decision to keep eager rebuilding.
 
 ## Checks
 
@@ -49,6 +55,17 @@ git apply --check "$lab/patches/node-map-split.patch"
 git apply --check "$lab/patches/node-map-bulk.patch"
 bash "$lab/tools/check-split.sh"
 node --expose-gc "$lab/tools/test-map-growth.cjs"
+```
+
+For a compile-only check of both patches with GCC, first generate the
+required headers using a separate Node build directory or checkout.
+The script checks the diffs and compiles temporary copies of the changed
+sources. The following uses the current checkout.
+
+```sh
+./configure --without-npm --without-intl
+make -C out -j2 BUILDTYPE=Release CXXFLAGS="-O0 -g0" run_torque generate_bytecode_builtins_list
+python3 tools/map-growth-experiment/tools/check-v8.py "$PWD" bulk split
 ```
 
 To try the split on a dedicated build machine, use a clean checkout
