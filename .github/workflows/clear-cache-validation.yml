@@ -1,0 +1,148 @@
+name: clearCache source validation
+
+on:
+  push:
+    branches:
+      - ci/clear-cache-validation-c756b942
+    paths:
+      - .github/workflows/clear-cache-validation.yml
+      - .clear-cache-validation/ready
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: private-fields
+            patch: Node-clearCache.patch
+          - variant: lazy
+            patch: Node-clearCache-lazy.patch
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out the validation branch
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 16
+          persist-credentials: false
+
+      - name: Prepare compiler and benchmark packages
+        if: ${{ hashFiles('.clear-cache-validation/ready') != '' }}
+        run: |
+          packages=()
+          if ! command -v clang-20 >/dev/null || ! command -v clang++-20 >/dev/null; then
+            packages+=(clang-20)
+          fi
+          if ! command -v ninja >/dev/null; then
+            packages+=(ninja-build)
+          fi
+          if ((${#packages[@]} > 0)); then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends "${packages[@]}"
+          fi
+          package_root="$RUNNER_TEMP/clear-cache-deps"
+          npm install --prefix "$package_root" --ignore-scripts --no-audit --no-fund --save-exact \
+            npm@11.21.3 pdf-lib@1.17.1
+          printf 'BENCH_NPM_ROOT=%s\nBENCH_PDF_LIB_ROOT=%s\n' \
+            "$package_root/node_modules/npm" "$package_root/node_modules/pdf-lib" >> "$GITHUB_ENV"
+          node - "$package_root/node_modules/npm" <<'JS' >> "$GITHUB_ENV"
+          const root = process.argv[2];
+          const Arborist = require(root + '/node_modules/@npmcli/arborist');
+          new Arborist({ path: root }).loadActual().then(tree => {
+            console.log('BENCH_NPM_INVENTORY=' + tree.inventory.size);
+          });
+          JS
+          clang++-20 --version
+          ninja --version
+
+      - name: Build and validate main and the ${{ matrix.variant }} candidate
+        if: ${{ hashFiles('.clear-cache-validation/ready') != '' }}
+        env:
+          CC: clang-20
+          CXX: clang++-20
+          BUILD_JOBS: '3'
+          TEST_JOBS: '2'
+          PATCH_FILE: ${{ matrix.patch }}
+        run: |
+          kit="$GITHUB_WORKSPACE/.clear-cache-validation"
+          results="$RUNNER_TEMP/clear-cache-results"
+          private_log="$RUNNER_TEMP/clear-cache-validation.log"
+          base=c756b942166d24a001cc3a7842adce1e022356ac
+          if ! git merge-base --is-ancestor "$base" HEAD; then
+            echo "::error::The checked-out branch does not have the pinned main revision in its history."
+            exit 1
+          fi
+          status=0
+          bash "$kit/validate.sh" "$GITHUB_WORKSPACE" "$kit" "$results" > "$private_log" 2>&1 || status=$?
+          if [[ -f "$results/status.tsv" ]]; then cat "$results/status.tsv"; fi
+          if (( status != 0 )); then
+            echo "::error::Validation exited with status $status. See the available stage and test summaries."
+          fi
+          exit "$status"
+
+      - name: Collect validation summaries
+        id: summaries
+        if: ${{ always() && hashFiles('.clear-cache-validation/ready') != '' }}
+        run: |
+          results="$RUNNER_TEMP/clear-cache-results"
+          summaries="$RUNNER_TEMP/clear-cache-summaries"
+          if [[ ! -f "$results/status.tsv" ]]; then exit 0; fi
+          mkdir "$summaries"
+          for file in status.tsv SHA256SUMS pairs.jsonl pairs-summary.txt control.jsonl control-summary.json; do
+            if [[ -s "$results/$file" ]]; then cp "$results/$file" "$summaries/"; fi
+          done
+          python3 - "$results" "$summaries" <<'PY'
+          import json
+          from pathlib import Path
+          import re
+          import sys
+
+          results, summaries = map(Path, sys.argv[1:])
+          report = {}
+          for variant in ("upstream", "candidate"):
+              entry = {}
+              tap = results / "logs" / f"test-{variant}.tap"
+              if tap.is_file():
+                  counts = dict(passed=0, failed=0, skipped=0, todo=0)
+                  for line in tap.read_text(encoding="utf-8", errors="replace").splitlines():
+                      plan = re.fullmatch(r"1\.\.(\d+)", line)
+                      if plan:
+                          entry["tap_planned"] = int(plan[1])
+                      match = re.match(r"^(not ok|ok) \d+\b", line)
+                      if match:
+                          directive = re.search(r"\s#\s*(SKIP|TODO)\b", line, re.IGNORECASE)
+                          if directive:
+                              counts[{"skip": "skipped", "todo": "todo"}[directive[1].lower()]] += 1
+                          else:
+                              counts["passed" if match[1] == "ok" else "failed"] += 1
+                  entry["tap"] = counts
+              probe = results / "logs" / f"probe-{variant}.jsonl"
+              if probe.is_file():
+                  rows = []
+                  for line in probe.read_text(encoding="utf-8", errors="replace").splitlines():
+                      try:
+                          row = json.loads(line)
+                      except json.JSONDecodeError:
+                          continue
+                      rows.append({key: row[key] for key in ("thread", "compiledInSnapshot", "loader", "version")})
+                  entry["snapshot_probe"] = rows
+              report[variant] = entry
+          (summaries / "test-summary.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+          PY
+          echo 'available=true' >> "$GITHUB_OUTPUT"
+
+      - name: Upload validation summaries and benchmark results
+        if: ${{ always() && steps.summaries.outputs.available == 'true' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: clear-cache-validation-${{ matrix.variant }}
+          path: ${{ runner.temp }}/clear-cache-summaries
+          if-no-files-found: error
+          retention-days: 7
