@@ -8,6 +8,11 @@
 #define NODE_CRC64_NVME_X64 1
 #include <emmintrin.h>
 #include <wmmintrin.h>
+#if defined(__linux__) && ((defined(__clang__) && __clang_major__ >= 16) || \
+                           (defined(__GNUC__) && __GNUC__ >= 12))
+#define NODE_CRC64_NVME_VPCLMUL 1
+#include <immintrin.h>
+#endif
 #if defined(_MSC_VER)
 #include <intrin.h>
 #else
@@ -112,7 +117,7 @@ inline uint64_t UpdateTable(uint64_t state, const uint8_t* data, size_t size) {
     data += 16;
     size -= 16;
   }
-  while (size >= 8) {
+  if (size >= 8) {
     state ^= LoadLittleEndian64(data);
     state = kTable[7][state & 0xff] ^ kTable[6][(state >> 8) & 0xff] ^
             kTable[5][(state >> 16) & 0xff] ^ kTable[4][(state >> 24) & 0xff] ^
@@ -121,6 +126,11 @@ inline uint64_t UpdateTable(uint64_t state, const uint8_t* data, size_t size) {
     data += 8;
     size -= 8;
   }
+
+  // At most seven bytes remain. Keep the serial tail compact.
+#if defined(NODE_CRC64_NVME_VPCLMUL) && defined(__clang__)
+#pragma clang loop unroll(disable)
+#endif
   while (size > 0) {
     state = (state >> 8) ^ kTable[0][(state ^ data[0]) & 0xff];
     data++;
@@ -184,9 +194,8 @@ constexpr uint64_t kFoldLanesHigh = XPowModP(kLaneBits + 63);
 constexpr uint64_t kFoldLanesLow = XPowModP(kLaneBits - 1);
 constexpr uint64_t kFold128High = XPowModP(128 + 63);
 constexpr uint64_t kFold128Low = XPowModP(128 - 1);
-// Multiplier that folds the high half of the last block 64 bits ahead, which
-// is where the CRC appends 64 zero bits to the data.
-constexpr uint64_t kFoldFinal = XPowModP(128 - 1);
+constexpr uint64_t kFold256High = XPowModP(256 + 63);
+constexpr uint64_t kFold256Low = XPowModP(256 - 1);
 constexpr uint64_t kBarrettQuotient = BarrettQuotient();
 // floor(P / x), reflected. P includes its x^64 term here.
 constexpr uint64_t kBarrettPoly = Reflect((kPoly >> 1) | (uint64_t{1} << 63));
@@ -199,7 +208,9 @@ constexpr size_t kMinAcceleratedSize = 2 * kBlockSize;
 #if defined(NODE_CRC64_NVME_X64)
 
 bool DetectAcceleration() {
-#if defined(__PCLMUL__)
+#if defined(NODE_CRC64_NVME_VPCLMUL)
+  return __builtin_cpu_supports("pclmul") != 0;
+#elif defined(__PCLMUL__)
   return true;
 #elif defined(_MSC_VER)
   int info[4];
@@ -331,24 +342,86 @@ NODE_CRC64_NVME_TARGET inline Block Fold(Block block,
       next);
 }
 
+#if defined(NODE_CRC64_NVME_VPCLMUL)
+// Each vector holds four independent 128-bit lanes in input order.
+__attribute__((target("avx512f,avx2,vpclmulqdq,pclmul")))
+inline __m512i FoldFour(__m512i block, __m512i multipliers, __m512i next) {
+  // 0x96 is the truth table for the XOR of three inputs.
+  return _mm512_ternarylogic_epi64(
+      _mm512_clmulepi64_epi128(block, multipliers, 0x00),
+      _mm512_clmulepi64_epi128(block, multipliers, 0x11),
+      next,
+      0x96);
+}
+
+// Process whole groups of eight blocks. The caller handles the remainder.
+__attribute__((target("avx512f,avx2,vpclmulqdq,pclmul")))
+Block FoldWide(uint64_t state, const uint8_t* data, size_t size) {
+  static_assert(kLanes * kBlockSize == 128);
+  const __m512i step =
+      _mm512_broadcast_i32x4(MakeBlock(kFoldLanesHigh, kFoldLanesLow));
+  __m512i a = _mm512_xor_si512(_mm512_loadu_si512(data),
+                               _mm512_zextsi128_si512(MakeBlock(state, 0)));
+  __m512i b = _mm512_loadu_si512(data + 64);
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#endif
+  for (size_t i = 128; i <= size - 128; i += 128) {
+    a = FoldFour(a, step, _mm512_loadu_si512(data + i));
+    b = FoldFour(b, step, _mm512_loadu_si512(data + i + 64));
+  }
+
+  // Combine halves at distances of four, two and one blocks.
+  constexpr uint64_t kFold512High = XPowModP(512 + 63);
+  constexpr uint64_t kFold512Low = XPowModP(512 - 1);
+  const __m512i k4 =
+      _mm512_broadcast_i32x4(MakeBlock(kFold512High, kFold512Low));
+  a = FoldFour(a, k4, b);
+  const __m256i k2 =
+      _mm256_broadcastsi128_si256(MakeBlock(kFold256High, kFold256Low));
+  const __m256i lo = _mm512_castsi512_si256(a);
+  const __m256i hi = _mm512_extracti64x4_epi64(a, 1);
+  const __m256i pair = _mm256_xor_si256(
+      _mm256_xor_si256(_mm256_clmulepi64_epi128(lo, k2, 0x00),
+                       _mm256_clmulepi64_epi128(lo, k2, 0x11)), hi);
+  return Fold(_mm256_castsi256_si128(pair),
+              MakeBlock(kFold128High, kFold128Low),
+              _mm256_extracti128_si256(pair, 1));
+}
+#endif
+
 // Works on the internal state, which is the complement of the checksum.
 // `size` must be at least kBlockSize.
 NODE_CRC64_NVME_TARGET uint64_t UpdateAccelerated(uint64_t state,
                                                   const uint8_t* data,
                                                   size_t size) {
-  // The state is combined with the first 64 bits of the data.
-  Block x0 = Xor(Load(data), MakeBlock(state, 0));
-  data += kBlockSize;
-  size -= kBlockSize;
-
   const Block fold128 = MakeBlock(kFold128High, kFold128Low);
+  Block x0;
+#if defined(NODE_CRC64_NVME_VPCLMUL)
+  // Require OS support for extended state as well as the instructions.
+  if (size >= kLanes * kBlockSize && __builtin_cpu_supports("avx512f") &&
+      __builtin_cpu_supports("avx2") && __builtin_cpu_supports("vpclmulqdq")) {
+    x0 = FoldWide(state, data, size);
+    data += size - size % (kLanes * kBlockSize);
+    size %= kLanes * kBlockSize;
+  } else
+#endif
+  {
+    // The state is combined with the first 64 bits of the data.
+    x0 = Xor(Load(data), MakeBlock(state, 0));
+    data += kBlockSize;
+    size -= kBlockSize;
+  }
 
   if (size >= (2 * kLanes - 1) * kBlockSize) {
-    Block lanes[kLanes];
-    lanes[0] = x0;
-    for (size_t i = 1; i < kLanes; i++) {
-      lanes[i] = Load(data + (i - 1) * kBlockSize);
-    }
+    Block lanes[kLanes] = {x0,
+                           Load(data),
+                           Load(data + 16),
+                           Load(data + 32),
+                           Load(data + 48),
+                           Load(data + 64),
+                           Load(data + 80),
+                           Load(data + 96)};
     data += (kLanes - 1) * kBlockSize;
     size -= (kLanes - 1) * kBlockSize;
 
@@ -361,23 +434,29 @@ NODE_CRC64_NVME_TARGET uint64_t UpdateAccelerated(uint64_t state,
       size -= kLanes * kBlockSize;
     } while (size >= kLanes * kBlockSize);
 
-    // Fold every lane into the one after it.
-    for (size_t i = 1; i < kLanes; i++) {
-      lanes[i] = Fold(lanes[i - 1], fold128, lanes[i]);
+    // Fold the even and odd lanes independently, then combine them.
+    const Block fold256 = MakeBlock(kFold256High, kFold256Low);
+    Block a = lanes[0];
+    Block b = lanes[1];
+    for (size_t i = 2; i < kLanes; i += 2) {
+      a = Fold(a, fold256, lanes[i]);
+      b = Fold(b, fold256, lanes[i + 1]);
     }
-    x0 = lanes[kLanes - 1];
+    x0 = Fold(a, fold128, b);
   }
 
-  while (size >= kBlockSize) {
+  const uint8_t* end = data + (size - size % kBlockSize);
+  size %= kBlockSize;
+  while (data < end) {
     x0 = Fold(x0, fold128, Load(data));
     data += kBlockSize;
-    size -= kBlockSize;
   }
 
   // Append the 64 zero bits of the CRC, which leaves the high half of the
   // block in place and folds the low half, then reduce 128 bits to 64.
   const Block reduce = MakeBlock(kBarrettQuotient, kBarrettPoly);
-  x0 = Xor(MultiplyLow(x0, MakeBlock(kFoldFinal, 0)), HighToLow(x0));
+  // The high half of fold128 already holds the final multiplier.
+  x0 = Xor(MultiplyLowHigh(x0, fold128), HighToLow(x0));
   Block quotient = MultiplyLow(x0, reduce);
   state = High(Xor(x0, MultiplyLowHigh(quotient, reduce))) ^ Low(quotient);
 
@@ -396,8 +475,13 @@ uint64_t ExtendPortable(uint64_t crc, const uint8_t* data, size_t size) {
 #if defined(NODE_CRC64_NVME_X64) || defined(NODE_CRC64_NVME_ARM64)
 
 bool IsAccelerated() {
+#if defined(NODE_CRC64_NVME_VPCLMUL)
+  // The compiler runtime already caches the feature bits.
+  return DetectAcceleration();
+#else
   static const bool accelerated = DetectAcceleration();
   return accelerated;
+#endif
 }
 
 uint64_t Extend(uint64_t crc, const uint8_t* data, size_t size) {
