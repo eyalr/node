@@ -2,7 +2,11 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <memory>
+#include <new>
+
 #include "src/base/atomicops.h"
+#include "src/base/build_config.h"
 #include "src/base/synchronization-point-support.h"
 #include "src/common/message-template.h"
 #include "src/execution/arguments-inl.h"
@@ -13,6 +17,14 @@
 #include "src/runtime/runtime-utils.h"
 #include "src/runtime/runtime.h"
 #include "third_party/fp16/src/include/fp16.h"
+
+#if V8_HOST_ARCH_X64 && V8_TARGET_ARCH_X64 && \
+    (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER)
+#define V8_HAS_UINT32_POWERSORT 1
+#include "src/codegen/cpu-features.h"
+#include "src/objects/backing-store.h"
+#include "src/runtime/uint32-powersort.h"
+#endif
 
 namespace v8 {
 namespace internal {
@@ -108,6 +120,51 @@ bool LessThanFloat16RawBits(uint16_t x, uint16_t y) {
   return CompareNum(fp16_ieee_to_fp32_value(x), fp16_ieee_to_fp32_value(y));
 }
 
+#ifdef V8_HAS_UINT32_POWERSORT
+bool TryUint32Powersort(Tagged<JSTypedArray> array, Tagged<JSArrayBuffer> buffer,
+                       size_t byte_length) {
+  constexpr size_t kMinLength = 1024;
+  // Keep the one-quarter-length scratch allocation at or below 64 MiB.
+  constexpr size_t kMaxLength = 64 * 1024 * 1024;
+  const size_t length = byte_length / sizeof(uint32_t);
+  if (length < kMinLength || length > kMaxLength ||
+      byte_length % sizeof(uint32_t) != 0 ||
+      array->type() != kExternalUint32Array ||
+      !CpuFeatures::IsSupported(AVX2) || array->is_on_heap() ||
+      buffer->is_resizable_by_js() || buffer->is_external()) {
+    return false;
+  }
+
+  // The view's fields can be corrupted in the sandbox. Validate the snapshot
+  // used by the kernel against the backing store's address, bounds and flags.
+  const auto backing_store = buffer->GetBackingStore();
+  if (!backing_store || backing_store->is_shared() ||
+      backing_store->is_resizable_by_js() || backing_store->is_immutable() ||
+      backing_store->is_wasm_memory()) {
+    return false;
+  }
+  const size_t store_length = backing_store->byte_length();
+  const size_t offset = array->byte_offset();
+  if (offset > store_length || byte_length > store_length - offset) {
+    return false;
+  }
+  auto* data = static_cast<uint8_t*>(backing_store->buffer_start()) + offset;
+  if (data != array->DataPtr() ||
+      reinterpret_cast<uintptr_t>(data) % alignof(uint32_t) != 0) {
+    return false;
+  }
+
+  auto* words = reinterpret_cast<uint32_t*>(data);
+  if (uint32_powersort::TrySortSingleRun(words, length)) return true;
+
+  std::unique_ptr<uint32_t[]> scratch(
+      new (std::nothrow) uint32_t[uint32_powersort::ScratchSize(length)]);
+  if (!scratch) return false;
+  uint32_powersort::Sort(words, length, scratch.get());
+  return true;
+}
+#endif
+
 }  // namespace
 
 RUNTIME_FUNCTION(Runtime_TypedArraySortFast) {
@@ -160,6 +217,12 @@ RUNTIME_FUNCTION(Runtime_TypedArraySortFast) {
   }
 
   DisallowGarbageCollection no_gc;
+
+#ifdef V8_HAS_UINT32_POWERSORT
+  if (!copy_data && TryUint32Powersort(*array, *buffer, byte_length)) {
+    return *array;
+  }
+#endif
 
   // The type is not necessarily consistent with the byte_length we read (a
   // sandbox attacker might have changed it). The code below must handle it
