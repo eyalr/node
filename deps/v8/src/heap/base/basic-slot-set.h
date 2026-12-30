@@ -11,6 +11,7 @@
 #include "src/base/atomic-utils.h"
 #include "src/base/bits.h"
 #include "src/base/platform/memory.h"
+#include "src/heap/base/simd-scan.h"
 
 namespace v8::internal {
 class WriteBarrierCodeStubAssembler;
@@ -30,6 +31,9 @@ enum SlotCallbackResult { KEEP_SLOT, REMOVE_SLOT };
 template <size_t SlotGranularity>
 class BasicSlotSet {
   static constexpr auto kSystemPointerSize = sizeof(void*);
+  using SimdScan = v8::internal::SimdScan;
+  static constexpr int kSimdCells =
+      SimdScan::kBytes ? SimdScan::kBytes / sizeof(uint32_t) : 1;
 
  public:
   using Address = uintptr_t;
@@ -283,6 +287,7 @@ class BasicSlotSet {
   static constexpr int kBitsPerBucket = kCellsPerBucket * kBitsPerCell;
   static constexpr int kBitsPerBucketLog2 =
       kCellsPerBucketLog2 + kBitsPerCellLog2;
+  static_assert(kCellsPerBucket % kSimdCells == 0);
 
   class Bucket final {
    public:
@@ -324,10 +329,16 @@ class BasicSlotSet {
       v8::base::AsAtomic32::Release_Store(cell(cell_index), value);
     }
 
+    // Requires exclusive access to the bucket.
     bool IsEmpty() const {
-      for (int i = 0; i < kCellsPerBucket; i++) {
-        if (cells_[i] != 0) {
-          return false;
+      if constexpr (kSimdCells > 1) {
+        if (cells_[0] != 0) return false;
+        for (int i = 0; i < kCellsPerBucket; i += kSimdCells) {
+          if (!SimdScan::IsZero(cell(i))) return false;
+        }
+      } else {
+        for (int i = 0; i < kCellsPerBucket; i++) {
+          if (cells_[i] != 0) return false;
         }
       }
       return true;

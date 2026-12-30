@@ -8,6 +8,7 @@
 #include "src/heap/live-object-range.h"
 // Include the non-inl header before the rest of the headers.
 
+#include "src/heap/base/simd-scan.h"
 #include "src/heap/heap-inl.h"
 #include "src/heap/normal-page-inl.h"
 #include "src/objects/instance-type-inl.h"
@@ -89,28 +90,38 @@ bool LiveObjectRange<kConcurrencyMode>::iterator::AdvanceToNextMarkedObject() {
         MarkingBitmap::IndexInCellMask(next_markbit_index);
     current_cell_ = cells_[current_cell_index_] & ~(mask - 1);
   }
-  // The next block finds any marked object starting from the current cell.
-  const MemoryChunk* chunk = page_->Chunk();
-  while (true) {
-    if (current_cell_) {
-      const auto trailing_zeros = base::bits::CountTrailingZeros(current_cell_);
-      Address current_cell_base =
-          chunk->address() + MarkingBitmap::CellToBase(current_cell_index_);
-      Address object_address = current_cell_base + trailing_zeros * kTaggedSize;
-      // The object may be a filler which we want to skip.
-      current_object_ = HeapObject::FromAddress(object_address);
-      const std::pair<Tagged<Map>, SafeHeapObjectSize> map_and_size =
-          ReadMapAndSize(current_object_);
-      current_map_ = map_and_size.first;
-      current_size_ =
-          ALIGN_TO_ALLOCATION_ALIGNMENT(map_and_size.second.value());
-      CHECK(page_->ContainsLimit(object_address + current_size_));
-      return true;
-    }
-    if (++current_cell_index_ >= MarkingBitmap::kCellsCount) break;
+  // Find the first nonzero cell starting from the current cell.
+  while (!current_cell_) {
+    if (++current_cell_index_ >= MarkingBitmap::kCellsCount) return false;
     current_cell_ = cells_[current_cell_index_];
+
+    if constexpr (SimdScan::kBytes > MarkingBitmap::kBytesPerCell) {
+      if (current_cell_) break;
+      constexpr size_t kCellsPerGroup =
+          SimdScan::kBytes / MarkingBitmap::kBytesPerCell;
+      static_assert(SimdScan::kBytes % MarkingBitmap::kBytesPerCell == 0);
+      // Probe in groups only after finding consecutive empty cells. Even in
+      // concurrent sweeping, the bitmap stays stable during iteration.
+      while (current_cell_index_ + kCellsPerGroup <
+                 MarkingBitmap::kCellsCount &&
+             SimdScan::IsZero(cells_ + current_cell_index_ + 1)) {
+        current_cell_index_ += kCellsPerGroup;
+      }
+    }
   }
-  return false;
+
+  const auto trailing_zeros = base::bits::CountTrailingZeros(current_cell_);
+  Address current_cell_base =
+      page_->Chunk()->address() + MarkingBitmap::CellToBase(current_cell_index_);
+  Address object_address = current_cell_base + trailing_zeros * kTaggedSize;
+  // The object may be a filler which we want to skip.
+  current_object_ = HeapObject::FromAddress(object_address);
+  const std::pair<Tagged<Map>, SafeHeapObjectSize> map_and_size =
+      ReadMapAndSize(current_object_);
+  current_map_ = map_and_size.first;
+  current_size_ = ALIGN_TO_ALLOCATION_ALIGNMENT(map_and_size.second.value());
+  CHECK(page_->ContainsLimit(object_address + current_size_));
+  return true;
 }
 
 // static

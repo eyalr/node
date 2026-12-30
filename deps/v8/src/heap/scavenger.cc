@@ -18,6 +18,7 @@
 #include "src/flags/flags.h"
 #include "src/handles/global-handles.h"
 #include "src/heap/array-buffer-sweeper.h"
+#include "src/heap/base/simd-scan.h"
 #include "src/heap/base/worklist.h"
 #include "src/heap/concurrent-marking.h"
 #include "src/heap/conservative-stack-visitor-inl.h"
@@ -581,6 +582,23 @@ class ScavengerObjectVisitorBase : public NewSpaceVisitor<ConcreteVisitor> {
                                    TSlot end) {
     using THeapObjectSlot = typename TSlot::THeapObjectSlot;
     CheckObjectAge(host);
+    if constexpr (SimdScan::kBytes != 0) {
+      static_assert(kSmiTag == 0 && kSmiTagMask == 1);
+      constexpr uint32_t kSlotsPerVector =
+          SimdScan::kBytes / TSlot::kSlotDataSize;
+      constexpr uint32_t kMinSlots = std::max<uint32_t>(16, kSlotsPerVector);
+      // A relocated object's body is visited by one worker. Keep the relaxed
+      // scalar loads for objects that are being scavenged in place.
+      if (start + kMinSlots <= end && !Heap::InFromPage(host)) {
+        const TSlot last_group = end - kSlotsPerVector;
+        // Stop probing at the first mixed group to keep pointer-dense ranges
+        // on the existing scalar path.
+        while (start <= last_group &&
+               SimdScan::AllSmis<TSlot::kSlotDataSize>(start.ToVoidPtr())) {
+          start += kSlotsPerVector;
+        }
+      }
+    }
     for (TSlot slot = start; slot < end; ++slot) {
       const std::optional<Tagged<Object>> optional_object =
           this->GetObjectFilterReadOnlyAndSmiFast(slot);
