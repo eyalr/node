@@ -163,10 +163,8 @@ class SlotSet final : public ::heap::base::BasicSlotSet<kTaggedSize> {
         });
   }
 
-  // Similar to SlotSet::Iterate() but marks potentially empty buckets
-  // internally. Stores true in empty_bucket_found in case a potentially empty
-  // bucket was found. Assumes that the possibly empty-array was already cleared
-  // by CheckPossiblyEmptyBuckets.
+  // Record candidates in the page's bitmap. Both remembered sets contribute
+  // to this bitmap until the collector finishes checking the page.
   template <typename Callback>
   size_t IterateAndTrackEmptyBuckets(
       Address chunk_start, size_t start_bucket, size_t end_bucket,
@@ -180,7 +178,7 @@ class SlotSet final : public ::heap::base::BasicSlotSet<kTaggedSize> {
   }
 
   // Check whether possibly empty buckets are really empty. Empty buckets are
-  // freed and the possibly empty state is cleared for all buckets.
+  // freed. The caller owns the bitmap shared by both remembered sets.
   bool CheckPossiblyEmptyBuckets(size_t buckets,
                                  PossiblyEmptyBuckets* possibly_empty_buckets) {
     bool empty = true;
@@ -202,8 +200,6 @@ class SlotSet final : public ::heap::base::BasicSlotSet<kTaggedSize> {
         // MergeOldToNewRememberedSets operation might remove a recorded bucket.
       }
     }
-
-    possibly_empty_buckets->Release();
 
     return empty;
   }

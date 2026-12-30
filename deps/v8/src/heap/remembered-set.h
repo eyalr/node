@@ -11,7 +11,6 @@
 #include "src/base/memory.h"
 #include "src/codegen/reloc-info.h"
 #include "src/common/globals.h"
-#include "src/heap/base/worklist.h"
 #include "src/heap/heap.h"
 #include "src/heap/memory-chunk-layout.h"
 #include "src/heap/mutable-page.h"
@@ -205,20 +204,13 @@ class RememberedSet : public AllStatic {
   }
 
   template <typename Callback>
-  static int IterateAndTrackEmptyBuckets(
-      MutablePage* chunk, Callback callback,
-      ::heap::base::Worklist<MutablePage*, 64>::Local* empty_chunks) {
+  static void IterateAndTrackEmptyBuckets(MutablePage* chunk, Callback callback) {
     SlotSet* slot_set = chunk->slot_set<type>();
-    int slots = 0;
     if (slot_set != nullptr) {
-      PossiblyEmptyBuckets* possibly_empty_buckets =
-          chunk->possibly_empty_buckets();
-      slots += slot_set->IterateAndTrackEmptyBuckets(
+      slot_set->IterateAndTrackEmptyBuckets(
           chunk->ChunkAddress(), 0, chunk->BucketsInSlotSet(), callback,
-          possibly_empty_buckets);
-      if (!possibly_empty_buckets->IsEmpty()) empty_chunks->Push(chunk);
+          chunk->possibly_empty_buckets());
     }
-    return slots;
   }
 
   static bool CheckPossiblyEmptyBuckets(MutablePage* chunk) {

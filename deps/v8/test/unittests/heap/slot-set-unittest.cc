@@ -59,6 +59,31 @@ TEST(PossiblyEmptyBuckets, ContainsAndInsert) {
   EXPECT_TRUE(possibly_empty_buckets.Contains(last + 1));
 }
 
+TEST(SlotSet, SharedEmptyBucketCandidates) {
+  // Exercise both inline and allocated candidate bitmaps.
+  for (size_t buckets : {2u, 100u}) {
+    SlotSet* foreground = SlotSet::Allocate(buckets);
+    SlotSet* background = SlotSet::Allocate(buckets);
+    PossiblyEmptyBuckets candidates;
+    const size_t offset = SlotSet::OffsetForBucket(buckets - 1);
+    for (SlotSet* set : {foreground, background}) {
+      set->Insert<SlotSet::NON_ATOMIC>(offset);
+      set->IterateAndTrackEmptyBuckets(
+          0, 0, buckets, [](MaybeObjectSlot) { return REMOVE_SLOT; },
+          &candidates);
+    }
+    // A promotion can refill one set before the collector checks both.
+    foreground->Insert<SlotSet::NON_ATOMIC>(offset + kTaggedSize);
+    EXPECT_FALSE(foreground->CheckPossiblyEmptyBuckets(buckets, &candidates));
+    EXPECT_TRUE(foreground->Contains(offset + kTaggedSize));
+    EXPECT_TRUE(background->CheckPossiblyEmptyBuckets(buckets, &candidates));
+    candidates.Release();
+    EXPECT_TRUE(candidates.IsEmpty());
+    SlotSet::Delete(foreground);
+    SlotSet::Delete(background);
+  }
+}
+
 TEST(TypedSlotSet, Iterate) {
   TypedSlotSet set(0);
   // These two constants must be static as a workaround

@@ -1909,6 +1909,7 @@ void ScavengerCollector::CollectGarbage() {
     while (empty_chunks_local.Pop(&chunk)) {
       RememberedSet<OLD_TO_NEW>::CheckPossiblyEmptyBuckets(chunk);
       RememberedSet<OLD_TO_NEW_BACKGROUND>::CheckPossiblyEmptyBuckets(chunk);
+      chunk->possibly_empty_buckets()->Release();
     }
 
 #ifdef DEBUG
@@ -2493,21 +2494,17 @@ void Scavenger::ScavengePage(MutablePage* page) {
 
   MemoryChunk* chunk = page->Chunk();
 
-  if (page->slot_set<OLD_TO_NEW, AccessMode::ATOMIC>() != nullptr) {
-    RememberedSet<OLD_TO_NEW>::IterateAndTrackEmptyBuckets(
-        page,
-        [this, chunk, page, record_old_to_shared_slots](MaybeObjectSlot slot) {
-          SlotCallbackResult result = CheckAndScavengeObject(heap_, slot);
-          // A new space string might have been promoted into the shared heap
-          // during GC.
-          DCHECK_IMPLIES(IsObjectInSlotShared(slot), result == REMOVE_SLOT);
-          if (result == REMOVE_SLOT && record_old_to_shared_slots) {
-            CheckOldToNewSlotForSharedUntyped(chunk, page, slot);
-          }
-          return result;
-        },
-        &local_empty_chunks_);
-  }
+  auto scavenge_slot = [this, chunk, page, record_old_to_shared_slots](
+                           MaybeObjectSlot slot) {
+    SlotCallbackResult result = CheckAndScavengeObject(heap_, slot);
+    // A new space string might have been promoted into the shared heap.
+    DCHECK_IMPLIES(IsObjectInSlotShared(slot), result == REMOVE_SLOT);
+    if (result == REMOVE_SLOT && record_old_to_shared_slots) {
+      CheckOldToNewSlotForSharedUntyped(chunk, page, slot);
+    }
+    return result;
+  };
+  RememberedSet<OLD_TO_NEW>::IterateAndTrackEmptyBuckets(page, scavenge_slot);
 
   if (page->is_executable()) {
     std::vector<std::tuple<Tagged<HeapObject>, SlotType, Address>> slot_updates;
@@ -2542,40 +2539,35 @@ void Scavenger::ScavengePage(MutablePage* page) {
       page->ReleaseTypedSlotSet(OLD_TO_NEW);
     }
 
-    WritableJitPage jit_page = ThreadIsolation::LookupWritableJitPage(
-        page->area_start(), page->area_size());
-    for (auto& slot_update : slot_updates) {
-      Tagged<HeapObject> new_target = std::get<0>(slot_update);
-      SlotType slot_type = std::get<1>(slot_update);
-      Address slot_address = std::get<2>(slot_update);
+    if (!slot_updates.empty()) {
+      WritableJitPage jit_page = ThreadIsolation::LookupWritableJitPage(
+          page->area_start(), page->area_size());
+      for (auto& slot_update : slot_updates) {
+        Tagged<HeapObject> new_target = std::get<0>(slot_update);
+        SlotType slot_type = std::get<1>(slot_update);
+        Address slot_address = std::get<2>(slot_update);
 
-      WritableJitAllocation jit_allocation =
-          jit_page.LookupAllocationContaining(slot_address);
-      UpdateTypedSlotHelper::UpdateTypedSlot(
-          jit_allocation, heap_, slot_type, slot_address,
-          [new_target](FullMaybeObjectSlot slot) {
-            slot.store(new_target);
-            return KEEP_SLOT;
-          });
+        WritableJitAllocation jit_allocation =
+            jit_page.LookupAllocationContaining(slot_address);
+        UpdateTypedSlotHelper::UpdateTypedSlot(
+            jit_allocation, heap_, slot_type, slot_address,
+            [new_target](FullMaybeObjectSlot slot) {
+              slot.store(new_target);
+              return KEEP_SLOT;
+            });
+      }
     }
   } else {
     DCHECK_NULL(page->typed_slot_set<OLD_TO_NEW>());
   }
 
-  if (page->slot_set<OLD_TO_NEW_BACKGROUND, AccessMode::ATOMIC>() != nullptr) {
-    RememberedSet<OLD_TO_NEW_BACKGROUND>::IterateAndTrackEmptyBuckets(
-        page,
-        [this, chunk, page, record_old_to_shared_slots](MaybeObjectSlot slot) {
-          SlotCallbackResult result = CheckAndScavengeObject(heap_, slot);
-          // A new space string might have been promoted into the shared heap
-          // during GC.
-          DCHECK_IMPLIES(IsObjectInSlotShared(slot), result == REMOVE_SLOT);
-          if (result == REMOVE_SLOT && record_old_to_shared_slots) {
-            CheckOldToNewSlotForSharedUntyped(chunk, page, slot);
-          }
-          return result;
-        },
-        &local_empty_chunks_);
+  RememberedSet<OLD_TO_NEW_BACKGROUND>::IterateAndTrackEmptyBuckets(
+      page, scavenge_slot);
+
+  // Both sets record candidates in the same per-page bitmap. Queue the page
+  // once, after both visits, even if both sets contained empty buckets.
+  if (!page->possibly_empty_buckets()->IsEmpty()) {
+    local_empty_chunks_.Push(page);
   }
 }
 
