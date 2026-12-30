@@ -32,8 +32,6 @@ template <size_t SlotGranularity>
 class BasicSlotSet {
   static constexpr auto kSystemPointerSize = sizeof(void*);
   using SimdScan = v8::internal::SimdScan;
-  static constexpr int kSimdCells =
-      SimdScan::kBytes ? SimdScan::kBytes / sizeof(uint32_t) : 1;
 
  public:
   using Address = uintptr_t;
@@ -287,7 +285,7 @@ class BasicSlotSet {
   static constexpr int kBitsPerBucket = kCellsPerBucket * kBitsPerCell;
   static constexpr int kBitsPerBucketLog2 =
       kCellsPerBucketLog2 + kBitsPerCellLog2;
-  static_assert(kCellsPerBucket % kSimdCells == 0);
+  static_assert(kCellsPerBucket * sizeof(uint32_t) % SimdScan::kGroupBytes == 0);
 
   class Bucket final {
    public:
@@ -331,15 +329,12 @@ class BasicSlotSet {
 
     // Requires exclusive access to the bucket.
     bool IsEmpty() const {
-      if constexpr (kSimdCells > 1) {
+      if constexpr (SimdScan::kEnabled) {
         if (cells_[0] != 0) return false;
-        for (int i = 0; i < kCellsPerBucket; i += kSimdCells) {
-          if (!SimdScan::IsZero(cell(i))) return false;
-        }
-      } else {
-        for (int i = 0; i < kCellsPerBucket; i++) {
-          if (cells_[i] != 0) return false;
-        }
+        return SimdScan::SkipZeros(cells_, sizeof(cells_)) == sizeof(cells_);
+      }
+      for (int i = 0; i < kCellsPerBucket; i++) {
+        if (cells_[i] != 0) return false;
       }
       return true;
     }

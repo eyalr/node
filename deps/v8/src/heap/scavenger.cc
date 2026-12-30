@@ -582,21 +582,16 @@ class ScavengerObjectVisitorBase : public NewSpaceVisitor<ConcreteVisitor> {
                                    TSlot end) {
     using THeapObjectSlot = typename TSlot::THeapObjectSlot;
     CheckObjectAge(host);
-    if constexpr (SimdScan::kBytes != 0) {
+    if constexpr (SimdScan::kEnabled) {
       static_assert(kSmiTag == 0 && kSmiTagMask == 1);
-      constexpr uint32_t kSlotsPerVector =
-          SimdScan::kBytes / TSlot::kSlotDataSize;
-      constexpr uint32_t kMinSlots = std::max<uint32_t>(16, kSlotsPerVector);
-      // A relocated object's body is visited by one worker. Keep the relaxed
-      // scalar loads for objects that are being scavenged in place.
+      constexpr uint32_t kMinSlots = 16;
+      // Only scan the stable body of a relocated object. Keep relaxed
+      // scalar loads for objects being scavenged in place.
       if (start + kMinSlots <= end && !Heap::InFromPage(host)) {
-        const TSlot last_group = end - kSlotsPerVector;
-        // Stop probing at the first mixed group to keep pointer-dense ranges
-        // on the existing scalar path.
-        while (start <= last_group &&
-               SimdScan::AllSmis<TSlot::kSlotDataSize>(start.ToVoidPtr())) {
-          start += kSlotsPerVector;
-        }
+        constexpr size_t kSlotSize = TSlot::kSlotDataSize;
+        const size_t bytes = (end - start) * kSlotSize;
+        start += static_cast<uint32_t>(
+            SimdScan::SkipSmis<kSlotSize>(start.ToVoidPtr(), bytes) / kSlotSize);
       }
     }
     for (TSlot slot = start; slot < end; ++slot) {

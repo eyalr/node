@@ -4,10 +4,12 @@
 
 #include "src/heap/slot-set.h"
 
+#include <cstring>
 #include <limits>
 #include <map>
 
 #include "src/common/globals.h"
+#include "src/heap/base/simd-scan.h"
 #include "src/heap/spaces.h"
 #include "src/objects/slots.h"
 #include "testing/gtest/include/gtest/gtest.h"
@@ -57,6 +59,30 @@ TEST(PossiblyEmptyBuckets, ContainsAndInsert) {
   EXPECT_TRUE(possibly_empty_buckets.Contains(0));
   EXPECT_TRUE(possibly_empty_buckets.Contains(last));
   EXPECT_TRUE(possibly_empty_buckets.Contains(last + 1));
+}
+
+TEST(SimdScan, UnalignedPrefixesAndTails) {
+  if constexpr (!SimdScan::kEnabled) return;
+  constexpr size_t kGroup = SimdScan::kGroupBytes;
+  uint8_t buffer[6 * kGroup + 1] = {};
+  uint8_t* start = buffer + 1;
+  for (size_t length = 0; length <= 6 * kGroup; ++length) {
+    EXPECT_EQ(length / kGroup * kGroup, SimdScan::SkipZeros(start, length));
+  }
+  // Write native-endian tagged values without assuming word alignment.
+  for (size_t offset = 0; offset < 6 * kGroup; offset += sizeof(uint64_t)) {
+    const uint64_t value = 1;
+    std::memcpy(start + offset, &value, sizeof(value));
+    EXPECT_EQ(offset / kGroup * kGroup, SimdScan::SkipSmis<8>(start, 6 * kGroup));
+    EXPECT_EQ(offset / kGroup * kGroup, SimdScan::SkipZeros(start, 6 * kGroup));
+    std::memset(start + offset, 0, sizeof(value));
+  }
+  for (size_t offset = 0; offset < 6 * kGroup; offset += sizeof(uint32_t)) {
+    const uint32_t value = 1;
+    std::memcpy(start + offset, &value, sizeof(value));
+    EXPECT_EQ(offset / kGroup * kGroup, SimdScan::SkipSmis<4>(start, 6 * kGroup));
+    std::memset(start + offset, 0, sizeof(value));
+  }
 }
 
 TEST(SlotSet, SharedEmptyBucketCandidates) {

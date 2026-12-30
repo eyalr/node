@@ -110,17 +110,16 @@ bool LiveObjectRange<kConcurrencyMode>::iterator::AdvanceToNextMarkedObject() {
     }
     if (++current_cell_index_ >= MarkingBitmap::kCellsCount) break;
     current_cell_ = cells_[current_cell_index_];
-    constexpr size_t kCellsPerGroup =
-        SimdScan::kBytes / MarkingBitmap::kBytesPerCell;
-    if constexpr (kCellsPerGroup >= 4) {
-      if (!current_cell_) {
-        // Skip complete empty groups only after two empty cells. Keep the
-        // index on the last known zero so the scalar search includes every
-        // cell of the first nonempty group or partial tail.
-        while (current_cell_index_ + kCellsPerGroup <
-                   MarkingBitmap::kCellsCount &&
-               SimdScan::IsZero(cells_ + current_cell_index_ + 1)) {
-          current_cell_index_ += kCellsPerGroup;
+    if constexpr (SimdScan::kEnabled) {
+      if (V8_UNLIKELY(!current_cell_)) {
+        // Skip complete empty groups only after two empty cells. Leave
+        // the first mixed group and partial tail to the scalar search.
+        const size_t next = current_cell_index_ + 1;
+        const size_t bytes = (MarkingBitmap::kCellsCount - next) *
+                             MarkingBitmap::kBytesPerCell;
+        if (bytes >= SimdScan::kGroupBytes) {
+          current_cell_index_ += SimdScan::SkipZeros(cells_ + next, bytes) /
+                                 MarkingBitmap::kBytesPerCell;
         }
         do {
           if (++current_cell_index_ >= MarkingBitmap::kCellsCount) return false;

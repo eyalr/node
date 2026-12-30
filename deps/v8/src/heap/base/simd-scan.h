@@ -8,65 +8,68 @@
 #include <cstddef>
 #include <cstdint>
 
-#if defined(__SSE2__) || defined(_M_X64)
-#include <immintrin.h>
-#elif defined(__aarch64__) && defined(__ARM_NEON)
-#include <arm_neon.h>
+#if (defined(__SSE2__) && (defined(__i386__) || defined(__x86_64__))) || \
+    (defined(_M_X64) && !defined(_M_ARM64EC)) || \
+    (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+#include <emmintrin.h>
+#define V8_GC_SCAN_SSE2 1
 #endif
 
 namespace v8::internal {
 
-// Only use these predicates for complete, stable groups of non-atomic slots.
-// The build's baseline ISA determines the width, without per-object dispatch.
+// Scan only stable, non-atomic memory. Return the length in bytes of the
+// matching prefix of complete groups. The caller handles mixed groups and
+// tails with its existing scalar loop.
 struct SimdScan {
-#if defined(__AVX512F__)
-  static constexpr size_t kBytes = 64;
-#elif defined(__AVX2__)
-  static constexpr size_t kBytes = 32;
-#elif defined(__SSE2__) || defined(_M_X64) || \
-    (defined(__aarch64__) && defined(__ARM_NEON))
-  static constexpr size_t kBytes = 16;
+  static constexpr size_t kGroupBytes = 32;
+#ifdef V8_GC_SCAN_SSE2
+  static constexpr bool kEnabled = true;
 #else
-  static constexpr size_t kBytes = 0;
+  static constexpr bool kEnabled = false;
 #endif
 
-  static bool IsZero(const void* p) { return TestZero<0>(p); }
+  static size_t SkipZeros(const void* p, size_t bytes) {
+    return Scan<0>(p, bytes);
+  }
 
   template <size_t SlotSize>
-  static bool AllSmis(const void* p) {
+  static size_t SkipSmis(const void* p, size_t bytes) {
     static_assert(SlotSize == 4 || SlotSize == 8);
-    return TestZero<SlotSize>(p);
+    return Scan<SlotSize>(p, bytes);
   }
 
  private:
   template <size_t SlotSize>
-  static bool TestZero(const void* p) {
-    // Smis have tag zero in the least significant bit of each tagged word.
-    constexpr uint64_t mask = SlotSize == 4 ? 0x100000001ULL : 1;
-#if defined(__AVX512F__)
-    auto v = _mm512_loadu_si512(p);
-    return !_mm512_test_epi64_mask(v, SlotSize ? _mm512_set1_epi64(mask) : v);
-#elif defined(__AVX2__)
-    auto v = _mm256_loadu_si256(static_cast<const __m256i*>(p));
-    return _mm256_testz_si256(v, SlotSize ? _mm256_set1_epi64x(mask) : v);
-#elif defined(__SSE2__) || defined(_M_X64)
-    auto v = _mm_loadu_si128(static_cast<const __m128i*>(p));
-    if constexpr (SlotSize) v = _mm_and_si128(v, _mm_set1_epi64x(mask));
-    return _mm_movemask_epi8(_mm_cmpeq_epi8(v, _mm_setzero_si128())) == 0xffff;
-#elif defined(__aarch64__) && defined(__ARM_NEON)
-    auto v = vld1q_u8(static_cast<const uint8_t*>(p));
-    if constexpr (SlotSize) {
-      v = vandq_u8(v, vreinterpretq_u8_u64(vdupq_n_u64(mask)));
+  static size_t Scan(const void* p, size_t bytes) {
+#ifdef V8_GC_SCAN_SSE2
+    const auto* data = static_cast<const uint8_t*>(p);
+    size_t i = 0;
+    for (; bytes - i >= kGroupBytes; i += kGroupBytes) {
+      auto lo = _mm_loadu_si128(reinterpret_cast<const __m128i*>(data + i));
+      auto hi = _mm_loadu_si128(reinterpret_cast<const __m128i*>(data + i + 16));
+      auto v = _mm_or_si128(lo, hi);
+      // For tagged slots, move the tag bit into the sign position of
+      // each lane so movemask tests just that bit.
+      if constexpr (SlotSize == 8) {
+        if (_mm_movemask_pd(_mm_castsi128_pd(_mm_slli_epi64(v, 63)))) break;
+      } else if constexpr (SlotSize == 4) {
+        if (_mm_movemask_ps(_mm_castsi128_ps(_mm_slli_epi32(v, 31)))) break;
+      } else if (_mm_movemask_epi8(_mm_cmpeq_epi8(v, _mm_setzero_si128())) !=
+                 0xffff) {
+        break;
+      }
     }
-    return vmaxvq_u8(v) == 0;
+    return i;
 #else
-    (void)mask;
     (void)p;
-    return false;
+    (void)bytes;
+    return 0;
 #endif
   }
 };
 
 }  // namespace v8::internal
+
+#undef V8_GC_SCAN_SSE2
 
 #endif  // V8_HEAP_BASE_SIMD_SCAN_H_
