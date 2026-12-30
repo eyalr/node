@@ -1722,7 +1722,7 @@ class SortCompareDefaultDescriptor : public StaticCallInterfaceDescriptor<SortCo
   INTERNAL_DESCRIPTOR()
   SANDBOXING_MODE(kSandboxed)
   DEFINE_RESULT_AND_PARAMETERS(1, kComparefn, kX, kY)
-  DEFINE_RESULT_AND_PARAMETER_TYPES(MachineType::AnyTagged(), MachineType::AnyTagged(), MachineType::AnyTagged(), MachineType::AnyTagged())
+  DEFINE_RESULT_AND_PARAMETER_TYPES(MachineType::TaggedSigned(), MachineType::AnyTagged(), MachineType::AnyTagged(), MachineType::AnyTagged())
   DECLARE_DEFAULT_DESCRIPTOR(SortCompareDefaultDescriptor)
 };
 
@@ -1731,7 +1731,7 @@ class SortCompareUserFnDescriptor : public StaticCallInterfaceDescriptor<SortCom
   INTERNAL_DESCRIPTOR()
   SANDBOXING_MODE(kSandboxed)
   DEFINE_RESULT_AND_PARAMETERS(1, kComparefn, kX, kY)
-  DEFINE_RESULT_AND_PARAMETER_TYPES(MachineType::AnyTagged(), MachineType::AnyTagged(), MachineType::AnyTagged(), MachineType::AnyTagged())
+  DEFINE_RESULT_AND_PARAMETER_TYPES(MachineType::TaggedSigned(), MachineType::AnyTagged(), MachineType::AnyTagged(), MachineType::AnyTagged())
   DECLARE_DEFAULT_DESCRIPTOR(SortCompareUserFnDescriptor)
 };
 
