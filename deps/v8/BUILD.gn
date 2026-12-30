@@ -5134,6 +5134,8 @@ v8_header_set("v8_internal_headers") {
     "src/roots/roots-inl.h",
     "src/roots/roots.h",
     "src/roots/static-roots.h",
+    "src/runtime/float-powersort.h",
+    "src/runtime/index-powersort.h",
     "src/runtime/runtime-utils.h",
     "src/runtime/runtime.h",
     "src/runtime/uint32-powersort.h",

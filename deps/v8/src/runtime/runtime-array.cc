@@ -12,8 +12,131 @@
 #include "src/objects/js-array-inl.h"
 #include "src/objects/object-conversions-inl.h"
 
+#if V8_HOST_ARCH_X64 && V8_TARGET_ARCH_X64 && \
+    (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER)
+#define V8_HAS_INDEX_POWERSORT 1
+#include "src/codegen/cpu-features.h"
+#include "src/debug/debug.h"
+#include "src/interpreter/bytecode-array-iterator.h"
+#include "src/objects/field-index-inl.h"
+#include "src/objects/js-function-inl.h"
+#include "src/objects/string-inl.h"
+#include "src/runtime/index-powersort.h"
+#endif
+
 namespace v8 {
 namespace internal {
+
+#ifdef V8_HAS_INDEX_POWERSORT
+namespace {
+
+// Only recognize the complete body (a, b) => a.field - b.field. Checking
+// bytecodes rather than source excludes shadowed variables and extra work.
+// Cold, instrumented and more complicated comparators use ordinary sort.
+bool FindSortField(Isolate* isolate, Tagged<Object> compare, Tagged<Map> map,
+                   FieldIndex* field, DisallowGarbageCollection& no_gc) {
+  using interpreter::Bytecode;
+  using interpreter::Register;
+  if (!IsJSFunction(compare) || isolate->debug()->is_active() ||
+      !isolate->is_javascript_execution_allowed() ||
+      map->instance_type() != JS_OBJECT_TYPE || map->is_dictionary_map() ||
+      map->is_deprecated() || map->is_access_check_needed() ||
+      map->has_named_interceptor()) return false;
+  auto shared = Cast<JSFunction>(compare)->shared();
+  if ((shared->kind() != FunctionKind::kArrowFunction &&
+       shared->kind() != FunctionKind::kNormalFunction) ||
+      !shared->HasBytecodeArray()) return false;
+  auto code = shared->GetBytecodeArray(isolate);
+  interpreter::BytecodeArrayIterator it(handle(code, isolate), 0, no_gc);
+  auto loads_argument = [&](int index) {
+    return !it.done() && it.current_bytecode() == Bytecode::kGetNamedProperty &&
+           it.GetRegisterOperand(0) == Register::FromParameterIndex(index);
+  };
+  if (!loads_argument(1)) return false;
+  auto name = it.GetConstantAtIndex(it.GetConstantPoolIndexOperand(1));
+  it.Advance();
+  if (it.done() || it.current_bytecode() != Bytecode::kStar0) return false;
+  it.Advance();
+  if (!loads_argument(2) ||
+      name != it.GetConstantAtIndex(it.GetConstantPoolIndexOperand(1))) {
+    return false;
+  }
+  it.Advance();
+  if (it.done() || it.current_bytecode() != Bytecode::kSub ||
+      it.GetRegisterOperand(0) != Register(0)) return false;
+  it.Advance();
+  if (it.done() || it.current_bytecode() != Bytecode::kReturn) return false;
+  it.Advance();
+  if (!it.done()) return false;
+
+  auto descriptors = map->instance_descriptors();
+  for (InternalIndex index : map->IterateOwnDescriptors()) {
+    if (descriptors->GetKey(index) != name) continue;
+    PropertyDetails details = descriptors->GetDetails(index);
+    if (details.kind() != PropertyKind::kData ||
+        details.location() != PropertyLocation::kField ||
+        details.representation().IsDouble()) return false;
+    *field = FieldIndex::ForDetails(map, details);
+    return true;
+  }
+  return false;
+}
+
+bool TrySortByKey(Isolate* isolate, Tagged<FixedArray> work, uint32_t n,
+                  Tagged<Object> compare) {
+  // At most ten bytes per element including merge space, capped at 40 MiB.
+  if (n < 1024 || n > (1u << 22) || n > work->ulength().value() ||
+      !CpuFeatures::IsSupported(AVX2)) return false;
+  DisallowGarbageCollection no_gc;
+  auto read = [&](uint32_t i) { return work->get(i); };
+  auto write = [&](uint32_t i, Tagged<Object> v) { work->set(i, v); };
+  if (IsUndefined(compare)) {
+    if (!IsSeqOneByteString(read(0))) return false;
+    auto string_at = [&](uint32_t i) {
+      auto s = Cast<SeqOneByteString>(read(i));
+      return std::string_view(reinterpret_cast<const char*>(s->GetChars(no_gc)),
+                              s->length());
+    };
+    auto key_at = [&](uint32_t i, uint32_t* key) {
+      if (!IsSeqOneByteString(read(i))) return false;
+      *key = index_powersort::Prefix(string_at(i));
+      return true;
+    };
+    if (!index_powersort::HasDistinctPrefixes(n, key_at)) return false;
+    auto refine = [&](uint64_t* records, uint32_t count) {
+      return index_powersort::ResolveTies(records, count, string_at);
+    };
+    return index_powersort::TrySort(n, key_at, refine, read, write);
+  }
+
+  if (!IsJSObject(read(0))) return false;
+  auto map = Cast<JSObject>(read(0))->map();
+  FieldIndex field;
+  if (!FindSortField(isolate, compare, map, &field, no_gc)) return false;
+  auto key_at = [&](uint32_t i, uint32_t* key) {
+    auto value = read(i);
+    if (!IsJSObject(value) || Cast<JSObject>(value)->map() != map) return false;
+    auto property = Cast<JSObject>(value)->RawFastPropertyAt(field);
+    if (!IsSmi(property)) return false;
+    *key = static_cast<uint32_t>(Smi::ToInt(property)) ^ 0x80000000u;
+    return true;
+  };
+  auto exact = [](uint64_t*, uint32_t) { return true; };
+  return index_powersort::TrySort(n, key_at, exact, read, write);
+}
+
+}  // namespace
+#endif
+
+RUNTIME_FUNCTION(Runtime_TrySortByKey) {
+  HandleScope scope(isolate);
+  DCHECK_EQ(3, args.length());
+#ifdef V8_HAS_INDEX_POWERSORT
+  if (TrySortByKey(isolate, Cast<FixedArray>(args[0]), args.smi_value_at(1),
+                   args[2])) return ReadOnlyRoots(isolate).true_value();
+#endif
+  return ReadOnlyRoots(isolate).false_value();
+}
 
 RUNTIME_FUNCTION(Runtime_TransitionElementsKind) {
   HandleScope scope(isolate);

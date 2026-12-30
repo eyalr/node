@@ -49,6 +49,7 @@ constexpr bool CanTriggerGC(T... properties) {
 #define FOR_EACH_INTRINSIC_ARRAY(F, I) \
   F(ArrayIncludes_Slow, 3, 1)          \
   F(ArrayIndexOf, 3, 1)                \
+  F(TrySortByKey, 3, 1)                \
   F(ArrayIsArray, 1, 1)                \
   F(ArraySpeciesConstructor, 1, 1)     \
   F(GrowArrayElements, 2, 1)           \

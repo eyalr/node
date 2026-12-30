@@ -20,9 +20,10 @@
 
 #if V8_HOST_ARCH_X64 && V8_TARGET_ARCH_X64 && \
     (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER)
-#define V8_HAS_UINT32_POWERSORT 1
+#define V8_HAS_TYPED_ARRAY_POWERSORT 1
 #include "src/codegen/cpu-features.h"
 #include "src/objects/backing-store.h"
+#include "src/runtime/float-powersort.h"
 #include "src/runtime/uint32-powersort.h"
 #endif
 
@@ -120,18 +121,20 @@ bool LessThanFloat16RawBits(uint16_t x, uint16_t y) {
   return CompareNum(fp16_ieee_to_fp32_value(x), fp16_ieee_to_fp32_value(y));
 }
 
-#ifdef V8_HAS_UINT32_POWERSORT
-bool TryUint32Powersort(Tagged<JSTypedArray> array, Tagged<JSArrayBuffer> buffer,
-                       size_t byte_length) {
-  constexpr size_t kMinLength = 1024;
-  // Keep the one-quarter-length scratch allocation at or below 64 MiB.
-  constexpr size_t kMaxLength = 64 * 1024 * 1024;
-  const size_t length = byte_length / sizeof(uint32_t);
-  if (length < kMinLength || length > kMaxLength ||
-      byte_length % sizeof(uint32_t) != 0 ||
-      array->type() != kExternalUint32Array ||
-      !CpuFeatures::IsSupported(AVX2) || array->is_on_heap() ||
-      buffer->is_resizable_by_js() || buffer->is_external()) {
+#ifdef V8_HAS_TYPED_ARRAY_POWERSORT
+constexpr size_t kPowersortMinLength = 1024;
+
+template <typename Key, bool floating_point>
+bool TryPowersortView(Tagged<JSTypedArray> array, Tagged<JSArrayBuffer> buffer,
+                     size_t byte_length) {
+  // Keep the Uint32Array quarter-length scratch allocation at or below
+  // 64 MiB. Floating-point sorts use a fixed scratch limit.
+  constexpr size_t kMaxLength = 256 * 1024 * 1024 / sizeof(Key);
+  const size_t length = byte_length / sizeof(Key);
+  if (length < kPowersortMinLength || length > kMaxLength ||
+      byte_length % sizeof(Key) != 0 || !CpuFeatures::IsSupported(AVX2) ||
+      array->is_on_heap() || buffer->is_resizable_by_js() ||
+      buffer->is_external()) {
     return false;
   }
 
@@ -150,18 +153,38 @@ bool TryUint32Powersort(Tagged<JSTypedArray> array, Tagged<JSArrayBuffer> buffer
   }
   auto* data = static_cast<uint8_t*>(backing_store->buffer_start()) + offset;
   if (data != array->DataPtr() ||
-      reinterpret_cast<uintptr_t>(data) % alignof(uint32_t) != 0) {
+      reinterpret_cast<uintptr_t>(data) % alignof(Key) != 0) {
     return false;
   }
 
-  auto* words = reinterpret_cast<uint32_t*>(data);
-  if (uint32_powersort::TrySortSingleRun(words, length)) return true;
+  auto* words = reinterpret_cast<Key*>(data);
+  if constexpr (floating_point) {
+    return float_powersort::TrySort(words, length);
+  } else {
+    if (uint32_powersort::TrySortSingleRun(words, length)) return true;
 
-  std::unique_ptr<uint32_t[]> scratch(
-      new (std::nothrow) uint32_t[uint32_powersort::ScratchSize(length)]);
-  if (!scratch) return false;
-  uint32_powersort::Sort(words, length, scratch.get());
-  return true;
+    std::unique_ptr<Key[]> scratch(
+        new (std::nothrow) Key[uint32_powersort::ScratchSize(length)]);
+    if (!scratch) return false;
+    uint32_powersort::Sort(words, length, scratch.get());
+    return true;
+  }
+}
+
+bool TryTypedArrayPowersort(Tagged<JSTypedArray> array,
+                            Tagged<JSArrayBuffer> buffer, size_t byte_length) {
+  if (byte_length < kPowersortMinLength * sizeof(uint32_t)) return false;
+
+  switch (array->type()) {
+    case kExternalUint32Array:
+      return TryPowersortView<uint32_t, false>(array, buffer, byte_length);
+    case kExternalFloat32Array:
+      return TryPowersortView<uint32_t, true>(array, buffer, byte_length);
+    case kExternalFloat64Array:
+      return TryPowersortView<uint64_t, true>(array, buffer, byte_length);
+    default:
+      return false;
+  }
 }
 #endif
 
@@ -218,8 +241,8 @@ RUNTIME_FUNCTION(Runtime_TypedArraySortFast) {
 
   DisallowGarbageCollection no_gc;
 
-#ifdef V8_HAS_UINT32_POWERSORT
-  if (!copy_data && TryUint32Powersort(*array, *buffer, byte_length)) {
+#ifdef V8_HAS_TYPED_ARRAY_POWERSORT
+  if (!copy_data && TryTypedArrayPowersort(*array, *buffer, byte_length)) {
     return *array;
   }
 #endif

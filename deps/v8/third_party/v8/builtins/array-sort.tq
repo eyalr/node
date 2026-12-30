@@ -15,6 +15,8 @@
 
 #include 'src/objects/sort-state.h'
 
+extern runtime TrySortByKey(Context, FixedArray, Smi, JSAny): Boolean;
+
 extern macro SortStateMapConstant(): Map;
 
 // SortState lives in the default Torque namespace (rather than 'array' below)
@@ -79,7 +81,7 @@ type FastObjectElements extends ElementsKind;
 
 transitioning macro Compare(
     implicit context: Context)(sortState: SortState, x: JSAny,
-    y: JSAny): Number {
+    y: JSAny): Smi {
   if (sortState.user_cmp_fn != Undefined) {
     return SortCompareUserFn(context, sortState.user_cmp_fn, x, y);
   } else {
@@ -376,7 +378,7 @@ Delete<FastDoubleElements>(context: Context, sortState: SortState, index: Smi):
 }
 
 transitioning builtin SortCompareDefault(
-    context: Context, comparefn: JSAny, x: JSAny, y: JSAny): Number {
+    context: Context, comparefn: JSAny, x: JSAny, y: JSAny): Smi {
   dcheck(comparefn == Undefined);
 
   if (TaggedIsSmi(x) && TaggedIsSmi(y)) {
@@ -400,18 +402,17 @@ transitioning builtin SortCompareDefault(
 }
 
 transitioning builtin SortCompareUserFn(
-    context: Context, comparefn: JSAny, x: JSAny, y: JSAny): Number {
+    context: Context, comparefn: JSAny, x: JSAny, y: JSAny): Smi {
   dcheck(comparefn != Undefined);
   const cmpfn = UnsafeCast<Callable>(comparefn);
+  const result = Call(context, cmpfn, Undefined, x, y);
+  if (TaggedIsSmi(result)) return UnsafeCast<Smi>(result);
 
-  // a. Let v be ? ToNumber(? Call(comparefn, undefined, x, y)).
-  const v = ToNumber_Inline(Call(context, cmpfn, Undefined, x, y));
-
-  // b. If v is NaN, return +0.
-  if (NumberIsNaN(v)) return 0;
-
-  // c. return v.
-  return v;
+  // Array sorting only tests whether the result is negative. NaN compares
+  // as equal, so both NaN and nonnegative values can take the same path.
+  const value = ToNumber_Inline(result);
+  if (Convert<float64>(value) < 0.0) return -1;
+  return 0;
 }
 
 builtin CanUseSameAccessor<ElementsAccessor : type extends ElementsKind>(
@@ -691,17 +692,12 @@ transitioning macro CountAndMakeRun(
 
   const elementLow = UnsafeCast<JSAny>(workArray.objects[low]);
   const elementLowPred = UnsafeCast<JSAny>(workArray.objects[low - 1]);
-  let order = Compare(sortState, elementLow, elementLowPred);
-
-  // TODO(szuend): Replace with "order < 0" once Torque supports it.
-  //               Currently the operator<(Number, Number) has return type
-  //               'never' and uses two labels to branch.
-  const isDescending: bool = order < 0 ? true : false;
+  const isDescending = Compare(sortState, elementLow, elementLowPred) < 0;
 
   let previousElement: JSAny = elementLow;
   for (let idx: Smi = low + 1; idx < high; ++idx) {
     const currentElement = UnsafeCast<JSAny>(workArray.objects[idx]);
-    order = Compare(sortState, currentElement, previousElement);
+    const order = Compare(sortState, currentElement, previousElement);
 
     if (isDescending) {
       if (order >= 0) break;
@@ -1290,6 +1286,11 @@ transitioning macro MergeHigh(
 transitioning macro ArrayPowerSortImpl(
     context: Context, sortState: SortState, length: Smi): void {
   if (length < 2) return;
+  if (length >= 1024 &&
+      TrySortByKey(context, sortState.work_array, length, sortState.user_cmp_fn) ==
+          True) {
+    return;
+  }
   let remaining: Smi = length;
 
   sortState.pending_runs =
