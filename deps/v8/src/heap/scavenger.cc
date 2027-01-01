@@ -11,6 +11,7 @@
 #include <unordered_map>
 
 #include "absl/container/flat_hash_set.h"
+#include "src/base/bits.h"
 #include "src/base/utils/random-number-generator.h"
 #include "src/common/globals.h"
 #include "src/execution/isolate-inl.h"
@@ -59,6 +60,12 @@
 #include "src/objects/slots-inl.h"
 #include "src/utils/utils-inl.h"
 
+#if defined(V8_COMPRESS_POINTERS) && defined(V8_HOST_ARCH_X64) && \
+    !defined(_M_ARM64EC)
+#include <emmintrin.h>
+#define V8_SCAVENGER_SSE2 1
+#endif
+
 namespace v8 {
 namespace internal {
 
@@ -72,6 +79,24 @@ using SurvivingNewLargeObjectsMap =
     std::unordered_map<Tagged<HeapObject>, Tagged<Map>, Object::Hasher>;
 
 namespace {
+
+#ifdef V8_SCAVENGER_SSE2
+constexpr uint32_t kSlotsPerMask = 16;
+
+// One bit per compressed slot, in address order. Shift the low tag into
+// the sign bit, then narrow with signed saturation to preserve that sign.
+V8_INLINE uint32_t HeapObjectMask(ObjectSlot start) {
+  static_assert(kSmiTag == 0 && kSmiTagMask == 1);
+  static_assert(ObjectSlot::kSlotDataSize == sizeof(uint32_t));
+  auto tags = [](ObjectSlot slot) {
+    auto v = _mm_loadu_si128(static_cast<const __m128i*>(slot.ToVoidPtr()));
+    return _mm_slli_epi32(v, 31);
+  };
+  const auto lo = _mm_packs_epi32(tags(start), tags(start + 4));
+  const auto hi = _mm_packs_epi32(tags(start + 8), tags(start + 12));
+  return _mm_movemask_epi8(_mm_packs_epi16(lo, hi));
+}
+#endif
 
 template <RememberedSetType kType>
 void AddToRememberedSet(const Heap* heap, const Tagged<HeapObject> host,
@@ -482,6 +507,36 @@ class ScavengerObjectVisitorBase : public NewSpaceVisitor<ConcreteVisitor> {
 
   V8_INLINE static constexpr bool ShouldUseUncheckedCast() { return true; }
   V8_INLINE static constexpr bool UsePrecomputedObjectSize() { return true; }
+
+#ifdef V8_SCAVENGER_SSE2
+  // Restrict vector loads to the strong slots of relocated fixed arrays.
+  // Pinned and large objects in from-space keep their atomic slot loads.
+  V8_INLINE size_t VisitFixedArray(Tagged<Map> map, Tagged<FixedArray> array,
+                                  MaybeObjectSize maybe_size) {
+    static_assert(!Base::ShouldVisitMapPointer());
+    const int size = static_cast<int>(maybe_size.AssumeSize());
+    DCHECK_EQ(size, FixedArray::BodyDescriptor::SizeOf(map, array));
+    // The length preceding the elements is always a Smi.
+    ObjectSlot start = array->RawFieldOfFirstElement();
+    ObjectSlot end(array.address() + size);
+    if (start + kSlotsPerMask <= end && !Heap::InFromPage(array)) {
+      do {
+        uint32_t mask = HeapObjectMask(start);
+        // Use the scalar loop once the group has more than two references.
+        const uint32_t rest = mask & (mask - 1);
+        if (rest & (rest - 1)) break;
+        while (mask != 0) {
+          ObjectSlot slot = start + base::bits::CountTrailingZeros32(mask);
+          VisitPointersImpl(array, slot, slot + 1);
+          mask &= mask - 1;
+        }
+        start += kSlotsPerMask;
+      } while (start + kSlotsPerMask <= end);
+    }
+    VisitPointersImpl(array, start, end);
+    return size;
+  }
+#endif
 
   V8_INLINE void VisitPointers(Tagged<HeapObject> host, ObjectSlot start,
                                ObjectSlot end) override {
@@ -2714,3 +2769,5 @@ RootScavengeVisitor::~RootScavengeVisitor() { scavenger_.Publish(); }
 
 }  // namespace internal
 }  // namespace v8
+
+#undef V8_SCAVENGER_SSE2
