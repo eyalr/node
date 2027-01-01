@@ -508,36 +508,6 @@ class ScavengerObjectVisitorBase : public NewSpaceVisitor<ConcreteVisitor> {
   V8_INLINE static constexpr bool ShouldUseUncheckedCast() { return true; }
   V8_INLINE static constexpr bool UsePrecomputedObjectSize() { return true; }
 
-#ifdef V8_SCAVENGER_SSE2
-  // Restrict vector loads to the strong slots of relocated fixed arrays.
-  // Pinned and large objects in from-space keep their atomic slot loads.
-  V8_INLINE size_t VisitFixedArray(Tagged<Map> map, Tagged<FixedArray> array,
-                                  MaybeObjectSize maybe_size) {
-    static_assert(!Base::ShouldVisitMapPointer());
-    const int size = static_cast<int>(maybe_size.AssumeSize());
-    DCHECK_EQ(size, FixedArray::BodyDescriptor::SizeOf(map, array));
-    // The length preceding the elements is always a Smi.
-    ObjectSlot start = array->RawFieldOfFirstElement();
-    ObjectSlot end(array.address() + size);
-    if (start + kSlotsPerMask <= end && !Heap::InFromPage(array)) {
-      do {
-        uint32_t mask = HeapObjectMask(start);
-        // Use the scalar loop once the group has more than two references.
-        const uint32_t rest = mask & (mask - 1);
-        if (rest & (rest - 1)) break;
-        while (mask != 0) {
-          ObjectSlot slot = start + base::bits::CountTrailingZeros32(mask);
-          VisitPointersImpl(array, slot, slot + 1);
-          mask &= mask - 1;
-        }
-        start += kSlotsPerMask;
-      } while (start + kSlotsPerMask <= end);
-    }
-    VisitPointersImpl(array, start, end);
-    return size;
-  }
-#endif
-
   V8_INLINE void VisitPointers(Tagged<HeapObject> host, ObjectSlot start,
                                ObjectSlot end) override {
     return VisitPointersImpl(host, start, end);
@@ -668,6 +638,36 @@ class ScavengerCopiedObjectVisitor final
  public:
   explicit ScavengerCopiedObjectVisitor(Scavenger* scavenger)
       : ScavengerObjectVisitorBase(scavenger) {}
+
+#ifdef V8_SCAVENGER_SSE2
+  // Scan only strong slots of copied fixed arrays. Pinned objects in
+  // from-space keep atomic slot loads. Promoted objects use their own visitor.
+  V8_INLINE size_t VisitFixedArray(Tagged<Map> map, Tagged<FixedArray> array,
+                                  MaybeObjectSize maybe_size) {
+    static_assert(!ShouldVisitMapPointer());
+    const int size = static_cast<int>(maybe_size.AssumeSize());
+    DCHECK_EQ(size, FixedArray::BodyDescriptor::SizeOf(map, array));
+    // The length preceding the elements is always a Smi.
+    ObjectSlot start = array->RawFieldOfFirstElement();
+    ObjectSlot end(array.address() + size);
+    if (start + kSlotsPerMask <= end && !Heap::InFromPage(array)) {
+      do {
+        uint32_t mask = HeapObjectMask(start);
+        // Use the scalar loop once the group has more than two references.
+        const uint32_t rest = mask & (mask - 1);
+        if (rest & (rest - 1)) break;
+        while (mask != 0) {
+          ObjectSlot slot = start + base::bits::CountTrailingZeros32(mask);
+          VisitPointersImpl(array, slot, slot + 1);
+          mask &= mask - 1;
+        }
+        start += kSlotsPerMask;
+      } while (start + kSlotsPerMask <= end);
+    }
+    VisitPointersImpl(array, start, end);
+    return size;
+  }
+#endif
 
   V8_INLINE size_t VisitEphemeronHashTable(Tagged<Map> map,
                                            Tagged<EphemeronHashTable> table,
